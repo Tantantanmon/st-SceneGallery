@@ -1,181 +1,921 @@
-/* Scene Capture Extension Styles */
-
-#sc-float-btn {
-    position: fixed;
-    bottom: 90px;
-    left: 50%;
-    transform: translateX(-50%);
-    -webkit-transform: translateX(-50%);
-    background: #f0f0f5;
-    color: #2a2a3a;
-    border: none;
-    border-radius: 99px;
-    padding: 14px 28px;
-    font-size: 15px;
-    font-weight: 600;
+/* 입력창 옆 단일 소환 버튼 (25px) */
+.pet-summon-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 25px;
+    height: 25px;
+    border-radius: 50%;
     cursor: pointer;
-    font-family: 'Pretendard', 'Noto Sans KR', sans-serif;
-    box-shadow: 5px 5px 12px rgba(0,0,0,0.15), -5px -5px 12px rgba(255,255,255,0.9);
-    z-index: 2147483647;
-    display: none;
+    color: #8e8e93;
+    position: relative;
+    margin: 0 3px;
+    transition: color 0.15s ease;
+}
+
+.pet-summon-btn:hover {
+    color: #5a5a56;
+}
+
+.pet-summon-btn i.ps-btn-icon {
+    font-size: 15px;
+}
+
+.pet-summon-btn.armed i.ps-btn-icon {
+    color: #0A84FF;
+    display: inline-block;
+    animation: ps-walk 0.6s ease-in-out infinite;
+}
+
+@keyframes ps-walk {
+    0%, 100% { transform: translateY(0) rotate(-4deg); }
+    50% { transform: translateY(-1px) rotate(4deg); }
+}
+
+#pet_summon_active {
+    position: relative !important;
+}
+
+#pet_summon_active .ps-cancel-badge {
+    display: none !important;
+    position: absolute !important;
+    top: -2px !important;
+    right: -2px !important;
+    left: auto !important;
+    bottom: auto !important;
+    width: 8px !important;
+    height: 8px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border-radius: 50% !important;
+    background: #FF3B30 !important;
+    border: 1.5px solid #ffffff !important;
+    cursor: pointer;
+}
+
+#pet_summon_active.armed .ps-cancel-badge {
+    display: block !important;
+}
+
+#pet_summoner_menu_item i {
+    width: 20px;
+    text-align: center;
+}
+
+/* ===== 커스텀 모달 / 바텀시트 공용 껍데기 (완전 화이트) ===== */
+.ps-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483000;
+    display: flex;
+    background: transparent;
+}
+
+.ps-overlay.ps-mobile {
+    align-items: flex-end;
+    justify-content: center;
+}
+
+.ps-overlay.ps-desktop {
+    align-items: center;
+    justify-content: center;
+    overflow-y: auto;
+    padding: 20px 0;
+}
+
+.ps-box {
+    position: relative;
+    background: #ffffff;
+    color: #1c1c1e;
+    font-size: 14px;
+}
+
+.ps-box.ps-mobile {
+    width: 100%;
+    max-height: 92vh;
+    max-height: 92dvh;
+    border-radius: 22px 22px 0 0;
+    overflow-y: auto;
+    border: 1px solid #f0f0f0;
+    box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.04);
+}
+
+.ps-box.ps-desktop {
+    width: 380px;
+    max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 40px);
+    border-radius: 18px;
+    overflow-y: auto;
+    margin: auto;
+    border: 1px solid #f0f0f0;
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.06);
+}
+
+.ps-box.ps-desktop-sm {
+    width: 300px;
+    max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 40px);
+    border-radius: 18px;
+    overflow-y: auto;
+    margin: auto;
+    border: 1px solid #f0f0f0;
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.06);
+}
+
+.ps-sheet-handle {
+    width: 36px;
+    height: 4px;
+    background: #e5e5ea;
+    border-radius: 99px;
+    margin: 10px auto 6px;
+}
+
+.ps-modal-header {
+    display: flex;
     align-items: center;
     gap: 8px;
-    animation: sc-fadein 0.2s ease;
-    -webkit-tap-highlight-color: transparent;
-    touch-action: manipulation;
-    pointer-events: auto;
+    padding: 12px 14px;
+    border-bottom: 1px solid #f0f0f0;
+    position: sticky;
+    top: 0;
+    background: #ffffff;
+    z-index: 1;
 }
 
-#sc-float-btn.visible { display: flex; }
-
-@keyframes sc-fadein {
-    from { opacity: 0; transform: translateX(-50%) translateY(8px); }
-    to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+.ps-modal-back {
+    cursor: pointer;
+    color: #0A84FF;
+    font-size: 15px;
+    margin-right: 2px;
 }
 
-.sc-checkbox-btn { opacity: 0; transition: opacity 0.15s; }
-.mes:hover .sc-checkbox-btn, .sc-checkbox-btn.selected { opacity: 1 !important; }
-.sc-checkbox-btn.selected { color: #6c5ce7 !important; }
-.mes.sc-selected { background: rgba(108, 92, 235, 0.04) !important; border-radius: 8px; }
-
-/* 갤러리 팝업 */
-#sc-gallery-popup {
-    position: fixed;
-    top: 0; left: 0;
-    width: 100vw;
-    height: 100vh;
-    height: 100dvh;
-    background: rgba(0,0,0,0.4);
-    z-index: 2147483647;
+.ps-modal-header-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: rgba(10, 132, 255, 0.1);
+    color: #0A84FF;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 32px;
-    animation: sc-overlay-in 0.2s ease;
+    font-size: 13px;
+    flex-shrink: 0;
 }
 
-@keyframes sc-overlay-in {
-    from { opacity: 0; }
-    to   { opacity: 1; }
+.ps-modal-title {
+    font-size: 13px;
+    font-weight: 600;
+    flex: 1;
 }
 
-#sc-gallery-inner {
-    background: #f0f0f5;
-    border-radius: 28px;
+.ps-modal-close {
+    cursor: pointer;
+    color: #8e8e93;
+    font-size: 16px;
+}
+
+.ps-modal-close:hover {
+    color: #3a3a3c;
+}
+
+.ps-modal-body {
+    padding: 12px 14px;
+    position: relative;
+    min-height: 80px;
+}
+
+.ps-modal-footer {
+    display: flex;
+    gap: 6px;
+    justify-content: flex-end;
+    padding: 10px 14px;
+    border-top: 1px solid #f0f0f0;
+}
+
+.ps-btn-ghost {
+    background: #ffffff;
+    border: 1px solid rgba(10, 132, 255, 0.3);
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 11px;
+    color: #0A84FF;
+    cursor: pointer;
+}
+
+.ps-btn-ghost:hover {
+    background: rgba(10, 132, 255, 0.06);
+}
+
+.ps-btn-solid {
+    background: #0A84FF;
+    border: none;
+    border-radius: 8px;
+    padding: 6px 16px;
+    font-size: 11px;
+    color: #ffffff;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.ps-btn-solid:hover {
+    background: #0870d6;
+}
+
+.ps-btn-reset {
     width: 100%;
-    max-width: 520px;
-    max-height: 86vh;
-    max-height: 86dvh;
-    overflow-y: auto;
-    overflow-x: hidden;
-    animation: sc-modal-in 0.25s ease;
-    font-family: 'Pretendard', 'Noto Sans KR', sans-serif;
-    box-shadow: 8px 8px 20px rgba(0,0,0,0.14), -8px -8px 20px rgba(255,255,255,0.9);
-    clip-path: inset(0 round 28px);
+    box-sizing: border-box;
+    margin-top: 4px;
+    background: #ffffff;
+    border: 1px solid rgba(10, 132, 255, 0.3);
+    color: #0A84FF;
+    font-size: 11px;
+    padding: 9px;
+    border-radius: 12px;
+    font-weight: 500;
+    cursor: pointer;
 }
 
-@keyframes sc-modal-in {
-    from { opacity: 0; transform: scale(0.96) translateY(8px); }
-    to   { opacity: 1; transform: scale(1) translateY(0); }
+.ps-btn-reset:hover {
+    background: rgba(10, 132, 255, 0.06);
 }
 
-/* 카드 생성 팝업 */
-#sc-create-popup {
-    position: fixed;
-    top: 0; left: 0;
-    width: 100vw;
-    height: 100vh;
-    height: 100dvh;
-    background: rgba(0,0,0,0.4);
-    z-index: 2147483647;
+/* 토글 스위치 */
+.ps-toggle {
+    position: relative;
+    width: 32px;
+    height: 18px;
+    flex-shrink: 0;
+    display: inline-block;
+}
+
+.ps-toggle input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+}
+
+.ps-toggle-track {
+    position: absolute;
+    inset: 0;
+    background: #d1d1d6;
+    border-radius: 99px;
+    cursor: pointer;
+    transition: background 0.2s;
+}
+
+.ps-toggle-track::before {
+    content: '';
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    left: 2px;
+    top: 2px;
+    background: #ffffff;
+    border-radius: 50%;
+    transition: transform 0.2s;
+}
+
+.ps-toggle input:checked + .ps-toggle-track {
+    background: #0A84FF;
+}
+
+.ps-toggle input:checked + .ps-toggle-track::before {
+    transform: translateX(14px);
+}
+
+.ps-row-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 2px;
+    font-size: 12px;
+    color: #3a3a3c;
+}
+
+/* ===== 홈 메뉴 (강아지/고양이/태그/무지개다리 진입) ===== */
+.pet-summoner-panel .ps-menu-row,
+.ps-menu-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: #fafafa;
+    border: 1px solid #f0f0f0;
+    border-radius: 16px;
+    padding: 12px;
+    cursor: pointer;
+    margin-bottom: 10px;
+}
+
+.ps-menu-row:hover {
+    border-color: rgba(10, 132, 255, 0.3);
+}
+
+.ps-menu-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: rgba(10, 132, 255, 0.08);
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 32px;
+    flex-shrink: 0;
 }
 
-#sc-create-inner {
-    background: #f0f0f5;
-    border-radius: 28px;
+.ps-menu-icon i {
+    font-size: 17px;
+    color: #0A84FF;
+}
+
+.ps-menu-icon-warm {
+    background: linear-gradient(135deg, #FFE8CC, #FFD6E8);
+}
+
+.ps-menu-icon-warm i {
+    color: #C7823D;
+}
+
+.ps-menu-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.ps-menu-title {
+    font-size: 12px;
+    font-weight: 600;
+    margin: 0;
+    color: #1c1c1e;
+}
+
+.ps-menu-sub {
+    font-size: 9px;
+    color: #8e8e93;
+    margin: 2px 0 0;
+}
+
+.ps-menu-chevron {
+    font-size: 13px;
+    color: #c7c7cc;
+    flex-shrink: 0;
+}
+
+.ps-menu-row-warm {
+    background: linear-gradient(135deg, #FFF8F0, #FFF0F5);
+    border-color: #F5E6D3;
+}
+
+/* ===== 리스트 화면 + 플로팅 추가 버튼 ===== */
+.ps-list-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 46px;
+}
+
+.ps-empty-hint {
+    font-size: 12px;
+    color: #8e8e93;
+    text-align: center;
+    padding: 24px 0 46px;
+}
+
+.ps-fab {
+    position: absolute;
+    right: 14px;
+    bottom: 14px;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: #1c1c1e;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+    cursor: pointer;
+}
+
+.ps-fab i {
+    color: #fff;
+    font-size: 15px;
+}
+
+/* ===== 펫 카드 (아코디언) ===== */
+.pet-summoner-panel .ps-card,
+.ps-card {
+    background: #ffffff;
+    border: 1px solid #f0f0f0;
+    border-radius: 16px;
+    overflow: hidden;
+}
+
+.ps-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    cursor: pointer;
+    background: rgba(10, 132, 255, 0.06);
+}
+
+.ps-head i.fa-dog,
+.ps-head i.fa-cat {
+    font-size: 15px;
+    color: #0A84FF;
+}
+
+.ps-head-title {
+    font-weight: 600;
+    font-size: 12px;
+    flex: 1;
+    color: #1c1c1e;
+}
+
+.ps-active-radio {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    color: #0A84FF;
+    background: #ffffff;
+    border: 1px solid rgba(10, 132, 255, 0.2);
+    padding: 2px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+}
+
+.ps-pet-delete {
+    color: #b0b0b5;
+    font-size: 12px;
+    cursor: pointer;
+    margin-left: 2px;
+}
+
+.ps-pet-delete:hover {
+    color: #FF3B30;
+}
+
+.ps-fields {
+    padding: 10px 12px;
+    background: #ffffff;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.ps-grid2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+.ps-field {
+    background: #fafafa;
+    border: 1px solid #f0f0f0;
+    border-radius: 10px;
+    padding: 6px 9px;
+}
+
+.ps-field label {
+    display: block;
+    font-size: 9px;
+    color: #8e8e93;
+    margin-bottom: 2px;
+}
+
+.ps-field textarea,
+.ps-field input[type="text"],
+.ps-field select {
+    background: transparent;
+    border: none;
+    color: #1c1c1e;
     width: 100%;
-    max-width: 480px;
-    max-height: 90vh;
-    max-height: 90dvh;
+    box-sizing: border-box;
+    padding: 0;
+    font-size: 12px;
+}
+
+.ps-field textarea:focus,
+.ps-field input[type="text"]:focus,
+.ps-field select:focus {
+    outline: none;
+}
+
+.ps-field:focus-within {
+    border-color: #0A84FF;
+}
+
+/* 펫 카드 안 태그 입력 (좋아하는것/싫어하는것/습관·루틴) */
+.ps-pet-tag-input {
+    width: 130px;
+    box-sizing: border-box;
+    background: #fafafa;
+    border: 1px solid #f0f0f0;
+    border-radius: 7px;
+    padding: 3px 7px;
+    font-size: 10px;
+    height: 22px;
+    margin-top: 5px;
+}
+
+.ps-pet-tag-input:focus {
+    outline: none;
+    border-color: #0A84FF;
+}
+
+/* 민감정보 박스 */
+.ps-sensitive-box {
+    background: rgba(255, 159, 10, 0.06);
+    border: 1px solid rgba(255, 159, 10, 0.25);
+    border-radius: 12px;
+    padding: 10px;
+}
+
+.ps-sensitive-label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 9px;
+    color: #B25E00;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    margin: 0 0 6px;
+}
+
+.ps-sensitive-input {
+    width: 100%;
+    box-sizing: border-box;
+    background: #fff;
+    border: 1px solid rgba(255, 159, 10, 0.3);
+    border-radius: 8px;
+    padding: 6px 8px;
+    font-size: 11px;
+    color: #1c1c1e;
+    resize: vertical;
+}
+
+.ps-sensitive-input:focus {
+    outline: none;
+    border-color: #FF9F0A;
+}
+
+.ps-episode-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 6px;
+}
+
+.ps-episode-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    background: #fafafa;
+    border: 1px solid #f0f0f0;
+    border-radius: 10px;
+    padding: 6px 9px;
+}
+
+.ps-episode-icon {
+    color: #0A84FF;
+    margin-top: 6px;
+    font-size: 11px;
+}
+
+.ps-episode-text {
+    flex: 1;
+    background: transparent;
+    border: none;
+    font-size: 12px;
+    padding: 5px 0;
+    resize: vertical;
+}
+
+.ps-episode-text:focus {
+    outline: none;
+}
+
+.ps-episode-remove {
+    cursor: pointer;
+    margin-top: 6px;
+    color: #b0b0b5;
+    font-size: 12px;
+}
+
+.ps-episode-remove:hover {
+    color: #FF3B30;
+}
+
+.ps-add-btn {
+    background: #fff;
+    border: 1px dashed #d1d1d6;
+    border-radius: 999px;
+    color: #8e8e93;
+    font-size: 11px;
+    padding: 4px 11px;
+    cursor: pointer;
+}
+
+.ps-add-btn:hover {
+    border-color: #0A84FF;
+    color: #0A84FF;
+}
+
+/* ===== 태그 관리 화면 ===== */
+.ps-subtitle {
+    font-size: 10px;
+    color: #8e8e93;
+    margin: 4px 0 6px;
+}
+
+.ps-tag-add-input {
+    background: #fafafa;
+    border: 1px solid #f0f0f0;
+    border-radius: 999px;
+    padding: 6px 12px;
+    margin-top: 8px;
+    font-size: 11px;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.ps-tag-add-input:focus {
+    border-color: #0A84FF;
+    outline: none;
+}
+
+/* 알약형 태그 - 공용 */
+.ps-pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.petsum-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: #ffffff;
+    color: #0A84FF;
+    font-size: 11px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    border: 1px solid rgba(10, 132, 255, 0.3);
+    user-select: none;
+}
+
+.petsum-pill:hover {
+    border-color: #0A84FF;
+}
+
+.petsum-pill.active {
+    background: #0A84FF;
+    color: #ffffff;
+    border-color: #0A84FF;
+}
+
+.petsum-pill-mgr,
+.ps-pet-tag-pill {
+    cursor: default;
+    background: #fafafa;
+    color: #3a3a3c;
+    border-color: #f0f0f0;
+    font-size: 10px;
+    padding: 4px 9px;
+}
+
+.petsum-pill-mgr .ps-tag-remove,
+.ps-pet-tag-pill .ps-pet-tag-remove {
+    cursor: pointer;
+    opacity: 0.6;
+    font-size: 9px;
+}
+
+.petsum-pill-mgr .ps-tag-remove:hover,
+.ps-pet-tag-pill .ps-pet-tag-remove:hover {
+    opacity: 1;
+    color: #FF3B30;
+}
+
+/* 태그 선택 팝업 (입력창 버튼 클릭 시) */
+.ps-tagpopup-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #1c1c1e;
+}
+
+.ps-tagpopup-header i {
+    color: #0A84FF;
+    font-size: 14px;
+}
+
+.ps-tagpopup-label {
+    font-size: 10px;
+    letter-spacing: 0.03em;
+    color: #0A84FF;
+    font-weight: 600;
+    text-transform: uppercase;
+    margin: 10px 0 6px;
+}
+
+.ps-tagpopup-input {
+    width: 100%;
+    box-sizing: border-box;
+    background: #fafafa;
+    border: 1px solid #f0f0f0;
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-size: 11px;
+    color: #1c1c1e;
+    resize: none;
+    margin-bottom: 4px;
+}
+
+.ps-tagpopup-input:focus {
+    outline: none;
+    border-color: #0A84FF;
+}
+
+.ps-tagpopup-hint {
+    font-size: 10px;
+    color: #b0b0b5;
+    margin: 6px 0 0;
+}
+
+/* ===== 무지개다리 화면 (따뜻한 톤) ===== */
+.ps-rainbow-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 0 12px;
+}
+
+.ps-rainbow-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #FFE8CC, #FFD6E8, #D6E8FF);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.ps-rainbow-icon i {
+    font-size: 20px;
+    color: #C7823D;
+}
+
+.ps-rainbow-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #6B4423;
+    margin: 0;
+}
+
+.ps-rainbow-profile-row {
+    width: 100%;
+}
+
+.ps-rainbow-profile-label {
+    display: block;
+    font-size: 9px;
+    color: #B08968;
+    margin-bottom: 4px;
+}
+
+.ps-rainbow-select {
+    width: 100%;
+    box-sizing: border-box;
+    background: #FFFDF9;
+    border: 1px solid #F0DFC8;
+    border-radius: 8px;
+    padding: 6px 8px;
+    font-size: 11px;
+    color: #6B4423;
+}
+
+.ps-rainbow-diary-box {
+    background: #FFFDF9;
+    border: 1px solid #F0DFC8;
+    border-radius: 16px;
+    padding: 14px;
+    width: 100%;
+    box-sizing: border-box;
+    font-size: 11px;
+    line-height: 1.75;
+    color: #5C4530;
+    white-space: pre-wrap;
+}
+
+.ps-rainbow-diary-empty {
+    color: #B08968;
+    text-align: center;
+}
+
+.ps-rainbow-btn {
+    width: 100%;
+    background: linear-gradient(135deg, #F4A261, #E76F51);
+    border: none;
+    border-radius: 14px;
+    padding: 11px;
+    font-size: 12px;
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 2px 10px rgba(231, 111, 81, 0.25);
+    cursor: pointer;
+}
+
+.ps-rainbow-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+/* 무지개다리 - 대화(채팅) 섹션 */
+.ps-rainbow-chat-section {
+    width: 100%;
+    margin-top: 4px;
+}
+
+.ps-rainbow-chat-log {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 160px;
     overflow-y: auto;
-    overflow-x: hidden;
-    font-family: 'Pretendard', 'Noto Sans KR', sans-serif;
-    box-shadow: 8px 8px 20px rgba(0,0,0,0.14), -8px -8px 20px rgba(255,255,255,0.9);
-    clip-path: inset(0 round 28px);
-    animation: sc-modal-in 0.25s ease;
+    margin: 6px 0 8px;
 }
 
-/* ── 모바일 대응 (아이폰 13 미니 기준 375px) ── */
-@media (max-width: 430px) {
-    #sc-gallery-popup,
-    #sc-create-popup {
-        padding: 0;
-        align-items: flex-end;
-        justify-content: flex-end;
-    }
-
-    #sc-gallery-inner {
-        max-width: 100%;
-        width: 100%;
-        max-height: 90vh;
-        max-height: 90dvh;
-        border-radius: 24px 24px 0 0;
-        padding-bottom: env(safe-area-inset-bottom, 0px);
-    }
-
-    #sc-create-inner {
-        max-width: 100%;
-        width: 100%;
-        max-height: 92vh;
-        max-height: 92dvh;
-        border-radius: 24px 24px 0 0;
-        padding-bottom: env(safe-area-inset-bottom, 0px);
-    }
-
-    #sc-float-btn {
-        bottom: calc(140px + env(safe-area-inset-bottom, 0px));
-        font-size: 14px;
-        padding: 12px 20px;
-        max-width: calc(100vw - 32px);
-        z-index: 2147483647;
-    }
-
-    .sc-checkbox-btn {
-        opacity: 1;
-    }
+.ps-rainbow-chat-bubble {
+    font-size: 11px;
+    padding: 7px 10px;
+    border-radius: 12px;
+    line-height: 1.5;
+    max-width: 85%;
+    word-break: break-word;
 }
 
-@media (max-width: 430px) {
-    /* 말풍선 최대 너비 확장 */
-    .sc-bubble-char, .sc-bubble-user { max-width: 92% !important; }
-
-    /* 버튼 터치 영역 확보 */
-    #sc-gallery-inner button,
-    #sc-create-inner button {
-        min-height: 44px;
-    }
-
-    /* 팝업 내부 패딩 줄이기 */
-    #sc-gallery-inner > div,
-    #sc-create-inner > div {
-        padding-left: 12px !important;
-        padding-right: 12px !important;
-    }
+.ps-rainbow-chat-user {
+    align-self: flex-end;
+    background: #0A84FF;
+    color: #fff;
+    border-bottom-right-radius: 4px;
 }
 
-/* ── 모바일 글자 크기 추가 증가 (+3px) ── */
-@media (max-width: 480px) {
-    [style*="font-size:15px;color:#5a5a7a"] { font-size: 18px !important; }
-    [style*="font-size:15.5px"] { font-size: 18.5px !important; }
-    [style*="font-size:12.5px;color:#707080"] { font-size: 15.5px !important; }
-    [style*="font-size:22px;font-weight:700;color:#2a2a3a"] { font-size: 25px !important; }
-    [style*="font-size:13px;color:#9898a8;margin-top:5px"] { font-size: 16px !important; }
-    [style*="font-size:15px;font-weight:700;color:#2a2a3a"] { font-size: 18px !important; }
-    [style*="font-size:12px;color:#9898b0"] { font-size: 15px !important; }
-    [style*="font-size:14px;color:#2a2a3a;font-style:italic"] { font-size: 17px !important; }
-    [style*="font-size:13px;color:#707080;font-style:italic"] { font-size: 16px !important; }
+.ps-rainbow-chat-pet {
+    align-self: flex-start;
+    background: #FFFDF9;
+    border: 1px solid #F0DFC8;
+    color: #5C4530;
+    border-bottom-left-radius: 4px;
+}
+
+.ps-rainbow-chat-typing {
+    opacity: 0.6;
+}
+
+.ps-rainbow-chat-input-row {
+    display: flex;
+    gap: 6px;
+}
+
+.ps-rainbow-chat-input {
+    flex: 1;
+    box-sizing: border-box;
+    background: #FFFDF9;
+    border: 1px solid #F0DFC8;
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-size: 11px;
+    color: #1c1c1e;
+}
+
+.ps-rainbow-chat-input:focus {
+    outline: none;
+    border-color: #E76F51;
+}
+
+.ps-rainbow-chat-send {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #F4A261, #E76F51);
+    border: none;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    font-size: 12px;
+}
+
+.ps-rainbow-chat-send:disabled {
+    opacity: 0.6;
+    cursor: default;
 }

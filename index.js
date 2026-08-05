@@ -1,1395 +1,1422 @@
-/**
- * Scene Capture — SillyTavern Extension
- * 명장면을 AI 카드로 저장하고 갤러리로 관리
- */
+// 천사에게 - SillyTavern extension
+//
+// v7 변경점:
+// - 메인 패널이 "홈 메뉴(강아지/고양이/태그/무지개다리) -> 목록 -> 상세" 내비게이션 구조로 전환
+// - 좋아하는것/싫어하는것/습관·루틴을 태그 입력 방식으로 변경, 소리 스타일 제거, 성별 추가
+// - 건강 등 민감정보를 별도 섹션으로 분리 (낮은 확률로만, 조심스러운 톤으로 반영)
+// - 무지개다리 일기 기능 추가 (AI 생성, 전용 API 프로필 전환 지원)
+// - 새로고침 시 활성 펫이 풀리는 문제 보정 (APP_READY 재동기화)
+//
+// extension_prompt_types / extension_prompt_roles 는 getContext()에 항상 노출되지 않을 수 있어
+// script.js에서 직접 가져옵니다 (공식 문서에서도 허용하는 패턴입니다).
+import { extension_prompt_types, extension_prompt_roles } from '../../../../script.js';
+import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
+import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 
-import { event_types } from '../../../events.js';
+const MODULE_NAME = 'pet_summoner';
+const PROMPT_KEY = 'pet_summoner_prompt';
+const SCHEMA_VERSION = 3;
 
-const EXT_NAME = 'st-SceneCapture';
-const STORAGE_KEY_PREFIX = 'sc_cards';
+const EMPTY_PET_FIELDS = Object.freeze({
+    name: '', age: '', breed: '', gender: '', size: '', energy: '',
+    likes: [], dislikes: [], habits: [], sensitive: '', episodes: [],
+});
 
-function getCurrentCharName() {
-    try {
-        const c = SillyTavern.getContext();
-        // avatar 파일명으로 고유 식별 (이름이 같아도 다른 캐릭터 구분 가능)
-        const avatar = c?.characters?.[c?.characterId]?.avatar?.replace(/\.[^/.]+$/, '') // 확장자 제거
-                    || c?.characters?.[c?.characterId]?.filename?.replace(/\.[^/.]+$/, '');
-        const name = c?.name2 || c?.characters?.[c?.characterId]?.name || 'default';
-        // avatar가 있으면 name_avatar 조합, 없으면 name만
-        return avatar ? `${name}_${avatar}` : name;
-    } catch(e) {
-        console.warn('[SC] getCurrentCharName 오류:', e);
-        return 'default';
-    }
+const defaultSettings = Object.freeze({
+    schemaVersion: SCHEMA_VERSION,
+    pets: {}, // id -> { id, species, ...EMPTY_PET_FIELDS }
+    activePetByCharacter: {}, // characterKey -> petId
+    selectedTags: [],
+    customNote: '',
+    oneShot: true,
+    tags: {
+        interaction: ['애교부리기', '앙탈부리기', '장난치기', '그냥 등장하기', '혼자 할일하기', '반갑게 맞이하기', '곁에 있어주기', '관심 끌기', '질투하기', '놀라기', '신나기'],
+        routine: ['산책하기', '밥 먹기', '약 먹이기 · 병원가기', '목욕 · 그루밍', '낮잠 · 잠자기', '장난감 놀이', '훈련 · 손'],
+    },
+    rainbowBridgeProfile: '',
+});
+
+function speciesLabel(species) {
+    return species === 'cat' ? '고양이' : '강아지';
 }
 
-function getCurrentCharKey() {
-    const name = getCurrentCharName();
-    const key = STORAGE_KEY_PREFIX + '_' + name.replace(/[^a-zA-Z0-9가-힣]/g, '_');
-    console.log('[SC] 현재 캐릭터 키:', key);
-    return key;
+function generatePetId() {
+    return `pet_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 }
-const PIN_LIMIT = 10;
-const VERSION = '6.1';
 
-const DEFAULT_PROMPT = `아래 대화를 분석해서 명장면 카드를 만들어줘. 반드시 아래 형식을 정확히 따라줘.
+function escapeHtml(str) {
+    return $('<div>').text(str == null ? '' : String(str)).html();
+}
 
-【절대 규칙】 등장인물 이름(NPC 포함)은 원문 영어/외국어 그대로 사용. 한국어 번역 절대 금지. Sophie=소피(X), Yos=요스(X)
+function escapeAttr(str) {
+    return escapeHtml(str).replace(/"/g, '&quot;');
+}
 
-형식:
-TITLE:제목(한 문장, 20자 이내)
-DATE:날짜 (대화 안의 infoblock, 날짜 언급, 맥락 등 어디서든 파악. 없으면 생략)
-LOCATION:장소 (대화 안의 infoblock, 장소 언급, 맥락 등 어디서든 파악. 없으면 생략)
-DESC:
-[narr] 서술 내용 (원문 서술을 최대한 그대로 가져와서 반말체로)
-[char] "캐릭터 대사 원문" / 한국어번역
-[thought] 캐릭터의 속마음 또는 내면 독백
-[narr] 서술 내용
-[user] "유저 대사 원문" / 한국어번역
-[npc:NPC이름] "NPC 대사 원문" / 한국어번역
-[narr] 서술 내용
-(대사와 서술을 번갈아가며 장면 흐름대로 나열. 총 15줄 이상, 두 문단 분량)
-VIBE:분위기 태그1,분위기 태그2(최대 2개, 한국어 짧게)
-ICON:장면 분위기에 어울리는 이모지 1개
-SONG:노래제목|아티스트|가사한줄|한국어번역
-
-규칙:
-- [narr] 서술은 원문에서 최대한 그대로 가져오고 반말체로. 서술 안 인물 이름은 한국어로 표기 (예: Max→막스, Sophie→소피, Sisi→시시). 서술 안 인물 이름은 한국어로 표기 (Max→막스, Sophie→소피, Sisi→시시 등)
-- [char] 는 캐릭터(AI) 대사, [user] 는 유저 대사
-- [thought] 는 캐릭터의 속마음/내면 독백 — 원문에서 *이탤릭* 또는 (괄호) 안에 있는 캐릭터의 내면 묘사를 여기에 넣을 것. 장면에 속마음이 없으면 생략.
-- [npc:이름] 은 제3자 NPC(조연) 대사 — 콜론 뒤에 NPC 이름 반드시 표기
-- ※ NPC 이름 규칙 (반드시 준수): 원문에 등장하는 이름을 그대로 사용할 것. 절대 한국어로 번역하거나 변형하지 말 것. 예) Sophie → [npc:Sophie] (O), [npc:소피] (X) / Yos → [npc:Yos] (O), [npc:요스] (X)
-- 대사가 영어면 반드시 "영어원문" / 한국어번역 형식으로 (슬래시로 구분)
-- 대사가 한국어면 그냥 "한국어대사" 그대로
-- 대사는 원문 말투 절대 변경 금지
-- SONG 규칙:
-  · 장면 분위기에 어울리는 실존하는 노래로
-  · 매번 다른 장르에서 선택 (팝, 인디, R&B, 재즈, 클래식팝, 영화OST, K-pop, 시티팝 등)
-  · 지나치게 유명한 곡(빌보드 역대 1위급)보다 숨겨진 명곡 우선
-  · 같은 아티스트 반복 금지
-  · 영어/외국어 노래: 가사한줄|한국어번역 형식
-  · 한국어 노래: 한국어가사한줄| (번역 칸 비워둘 것)`;
-
-const DEFAULTS = {
-    enabled: true,
-    apiSource: 'main',
-    connectionProfileId: '',
-    maxTokens: 1500,
-    contextMessages: 3,
-    prompt: DEFAULT_PROMPT,
-    version: VERSION,
-};
-
-const TAGS = {
-    happy:    { label: '😊 Happy',   color: '#27ae60', bg: '#f0fff0' },
-    love:     { label: '💕 Love',    color: '#e84393', bg: '#fff0f7' },
-    passion:  { label: '🥀 Passion', color: '#c0576a', bg: '#ffeef2' },
-    comic:    { label: '🤣 Comic',   color: '#f39c12', bg: '#fffbf0' },
-    sad:      { label: '🥺 Sad',     color: '#2980b9', bg: '#eef5fd' },
-    fight:    { label: '😤 Fight',   color: '#e05577', bg: '#fff0f3' },
-    farewell: { label: '🌧️ Farewell',color: '#6c5ce7', bg: '#f3f0ff' },
-    holiday:  { label: '🎄 Holiday', color: '#2ecc71', bg: '#edfff4' },
-};
-
-const GRADIENT_COLORS = [
-    'rgba(253,203,110,0.4)', 'rgba(253,121,168,0.3)',
-    'rgba(116,185,255,0.35)', 'rgba(162,155,254,0.35)',
-    'rgba(255,180,100,0.3)', 'rgba(108,92,231,0.3)',
-    'rgba(45,200,150,0.3)',
-];
-
-// 뉴모피즘 그림자 상수 (배경 #f0f0f5 기준)
-const NEO_OUT  = '5px 5px 12px rgba(0,0,0,0.12),-5px -5px 12px rgba(255,255,255,0.9)';
-const NEO_MD   = '4px 4px 10px rgba(0,0,0,0.11),-4px -4px 10px rgba(255,255,255,0.9)';
-const NEO_SM   = '3px 3px 7px rgba(0,0,0,0.1),-3px -3px 7px rgba(255,255,255,0.88)';
-const NEO_XS   = '2px 2px 5px rgba(0,0,0,0.09),-2px -2px 5px rgba(255,255,255,0.88)';
-const NEO_IN   = 'inset 3px 3px 7px rgba(0,0,0,0.1),inset -3px -3px 7px rgba(255,255,255,0.88)';
-
-let settings = {};
-let ctx = null;
-let selectedMsgs = new Set();
-let firstSelectedId = null;
-
-function isMobileSceneCaptureUI() {
+function isMobile() {
     try {
-        return window.matchMedia('(max-width: 430px), (pointer: coarse)').matches;
+        return window.matchMedia('(max-width:430px),(pointer:coarse)').matches;
     } catch {
         return window.innerWidth <= 430;
     }
 }
 
-function save() { ctx.saveSettingsDebounced(); }
-
-function esc(str) {
-    const d = document.createElement('div');
-    d.textContent = String(str ?? '');
-    return d.innerHTML;
-}
-
-function getCards() {
-    try {
-        const key = getCurrentCharKey();
-        const allCards = ctx.extensionSettings[EXT_NAME]?.cardStore || {};
-        return allCards[key] || [];
-    } catch { return []; }
-}
-
-function saveCards(cards) {
-    try {
-        const key = getCurrentCharKey();
-        if (!ctx.extensionSettings[EXT_NAME].cardStore) {
-            ctx.extensionSettings[EXT_NAME].cardStore = {};
-        }
-        ctx.extensionSettings[EXT_NAME].cardStore[key] = cards;
-        ctx.saveSettingsDebounced();
-        console.log('[SC] 카드 저장됨:', key, cards.length + '개');
-    } catch(e) {
-        console.error('[SC] 카드 저장 실패:', e);
-    }
-}
-
-function randomGradient() {
-    return GRADIENT_COLORS[Math.floor(Math.random() * GRADIENT_COLORS.length)];
-}
-
-async function init() {
-    console.log(`[${EXT_NAME}] 초기화 시작...`);
-    ctx = SillyTavern.getContext();
-    if (!ctx.extensionSettings[EXT_NAME]) ctx.extensionSettings[EXT_NAME] = structuredClone(DEFAULTS);
-    settings = ctx.extensionSettings[EXT_NAME];
-    if (settings.version !== VERSION) {
-        settings.prompt = DEFAULT_PROMPT;
-        settings.version = VERSION;
-        settings.maxTokens = 1500;
-        save();
-        toastr.info(`Scene Capture v${VERSION}으로 업데이트됐어요! 📸`);
-    }
-    for (const [k, v] of Object.entries(DEFAULTS)) if (settings[k] === undefined) settings[k] = v;
-    await loadSettingsUI();
-    addMagicButton();
-    initEventListeners();
-    injectMemoryPrompt();
-    console.log(`[${EXT_NAME}] 초기화 완료`);
-}
-
-async function loadSettingsUI() {
-    const html = `<div class="sc_settings"><div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header">
-<b>Scene Capture v${VERSION}</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-</div><div class="inline-drawer-content">
-<label class="checkbox_label marginBot5"><input type="checkbox" class="sc_enabled" /><span>활성화</span></label>
-<hr/>
-<div class="title_restorable"><b>API 설정</b></div>
-<div class="marginBot5"><label>API 소스</label><select class="sc_api_source text_pole wide100p"><option value="main">Main API</option></select></div>
-<div class="sc_profile_row marginBot5" style="display:none;"><label>Connection Profile</label><select class="sc_profile_select text_pole wide100p"></select></div>
-<div class="marginBot5"><label>최대 응답 토큰 수</label><input type="number" class="sc_max_tokens text_pole wide100p" min="100" max="4000"/></div>
-</div></div></div>`;
-    $('#extensions_settings').append(html);
-    const s = $('.sc_settings');
-    s.find('.sc_enabled').prop('checked', settings.enabled).on('change', function() { settings.enabled = $(this).prop('checked'); save(); });
-    const sourceSelect = s.find('.sc_api_source');
-    sourceSelect.empty().append('<option value="main">Main API</option>');
-    try {
-        const cmrs = ctx.ConnectionManagerRequestService;
-        if (cmrs && typeof cmrs.getSupportedProfiles === 'function') {
-            const profiles = cmrs.getSupportedProfiles();
-            if (Array.isArray(profiles)) profiles.forEach(p => {
-                const id = p.id || p.profileId || p.uuid || '';
-                const name = p.name || p.profileName || id;
-                if (id) sourceSelect.append(`<option value="profile:${id}">${esc(name)}</option>`);
-            });
-        }
-    } catch(e) {}
-    const curVal = settings.apiSource === 'profile' && settings.connectionProfileId ? `profile:${settings.connectionProfileId}` : 'main';
-    sourceSelect.val(curVal);
-    if (settings.apiSource === 'profile') s.find('.sc_profile_row').show();
-    sourceSelect.on('change', function() {
-        const val = $(this).val();
-        if (val === 'main') { settings.apiSource = 'main'; settings.connectionProfileId = ''; s.find('.sc_profile_row').hide(); }
-        else { settings.apiSource = 'profile'; settings.connectionProfileId = val.replace('profile:', ''); s.find('.sc_profile_row').show(); }
-        save();
+// 일부 모바일 브라우저/웹뷰에서는 click 이벤트가 터치에서 제대로 합성되지 않거나
+// 지연될 수 있어, touchend도 함께 걸어 확실히 반응하게 한다.
+// 같은 조작에서 click과 touchend가 둘 다 발생하는 기기에서는 중복 실행되지 않도록
+// 짧은 시간 안의 재호출은 건너뛴다.
+function bindTap(selector, handler, namespace = '') {
+    let lastTouchTime = 0;
+    $(document).on(`touchend${namespace}`, selector, function (e) {
+        lastTouchTime = Date.now();
+        handler.call(this, e);
     });
-    s.find('.sc_max_tokens').val(settings.maxTokens).on('change', function() { settings.maxTokens = Number($(this).val()); save(); });
-}
-
-function addMagicButton() {
-    if (document.getElementById('sc-magic-btn')) return;
-    const tryAdd = () => {
-        const target = document.querySelector('#extensionsMenu') || document.querySelector('.extensions_block') || document.querySelector('#extension_settings .extensions_block') || null;
-        if (!target) { setTimeout(tryAdd, 1500); return; }
-        if (document.getElementById('sc-magic-btn')) return;
-        const btn = document.createElement('div');
-        btn.id = 'sc-magic-btn';
-        btn.className = 'extension_container interactable';
-        btn.setAttribute('tabindex', '0');
-        btn.style.cssText = 'cursor:pointer;';
-        btn.innerHTML = `<i class="fa-solid fa-camera" style="margin-right:6px;"></i><span>명장면 갤러리</span>`;
-        btn.style.cssText = 'cursor:pointer;display:flex;align-items:center;';
-        btn.addEventListener('click', openGallery);
-        btn.addEventListener('touchend', (e) => { e.preventDefault(); openGallery(); }, { passive: false });
-        target.appendChild(btn);
-    };
-    tryAdd();
-}
-
-function initEventListeners() {
-    addCheckboxesToAll();
-    const chatEl = document.getElementById('chat');
-    if (chatEl) {
-        new MutationObserver(mutations => {
-            for (const m of mutations)
-                for (const node of m.addedNodes)
-                    if (node instanceof HTMLElement && node.classList.contains('mes'))
-                        addCheckboxToMessage(node);
-        }).observe(chatEl, { childList: true });
-    }
-    ctx.eventSource.on(event_types.CHAT_CHANGED, () => {
-        selectedMsgs.clear(); firstSelectedId = null; updateFloatBtn();
-        setTimeout(() => { addCheckboxesToAll(); injectMemoryPrompt(); }, 500);
+    $(document).on(`click${namespace}`, selector, function (e) {
+        if (Date.now() - lastTouchTime < 700) return;
+        handler.call(this, e);
     });
 }
 
-function addCheckboxesToAll() { document.querySelectorAll('#chat .mes').forEach(addCheckboxToMessage); }
+// 순수 DOM 요소(createElement로 만든 모달 등)에 붙일 때 쓰는 버전.
+function addTapListener(el, handler) {
+    if (!el) return;
+    let lastTouchTime = 0;
+    el.addEventListener('touchend', (e) => {
+        lastTouchTime = Date.now();
+        handler(e);
+    });
+    el.addEventListener('click', (e) => {
+        if (Date.now() - lastTouchTime < 700) return;
+        handler(e);
+    });
+}
 
-function addCheckboxToMessage(mesEl) {
-    if (mesEl.querySelector('.sc-checkbox-btn')) return;
-    const btn = document.createElement('div');
-    btn.title = '장면 선택';
-    btn.className = 'mes_button sc-checkbox-btn fa-regular fa-circle interactable';
-    btn.tabIndex = 0;
-    btn.setAttribute('role', 'button');
-    const handler = (e) => {
-        e.stopPropagation();
-        e.preventDefault();
-        toggleSelect(mesEl, btn);
-    };
-    if (window.PointerEvent) btn.addEventListener('pointerup', handler);
-    else {
-        btn.addEventListener('click', handler);
-        btn.addEventListener('touchend', handler, { passive: false });
+// ---------- 설정 로드 / 마이그레이션 ----------
+
+function migrateIfNeeded(settings) {
+    if (settings.schemaVersion === SCHEMA_VERSION) return;
+
+    // v1 -> v2: settings.pets = { dog: {...}, cat: {...} }, settings.activePet = 'dog'|'cat'|null
+    const legacyPets = settings.pets;
+    if (legacyPets && (legacyPets.dog || legacyPets.cat) && !legacyPets.dog?.id && !legacyPets.cat?.id) {
+        const migrated = {};
+        for (const key of ['dog', 'cat']) {
+            const p = legacyPets[key];
+            if (!p) continue;
+            const hasContent = [p.name, p.age, p.breed, p.size, p.likes, p.dislikes, p.habits, p.sound, p.energy, p.health, p.routine]
+                .some((v) => (v || '').trim()) || (p.episodes && p.episodes.length);
+            if (hasContent) {
+                const id = generatePetId();
+                migrated[id] = { id, species: key, ...p };
+            }
+        }
+        settings.pets = migrated;
     }
-    const extraBtns = mesEl.querySelector('.mes_buttons .extraMesButtons');
-    if (!extraBtns) return;
-    extraBtns.prepend(btn);
+    if (!settings.pets) settings.pets = {};
+    if (!settings.activePetByCharacter) settings.activePetByCharacter = {};
+    delete settings.activePet;
 
-    // 모바일 전용 📸 버튼 (선택 후 즉시 팝업)
-    if (isMobileSceneCaptureUI()) {
-        if (mesEl.querySelector('.sc-open-btn')) return;
-        const openBtn = document.createElement('div');
-        openBtn.className = 'mes_button sc-open-btn fa-solid fa-camera interactable';
-        openBtn.title = '카드 만들기';
-        openBtn.tabIndex = 0;
-        const openHandler = (e) => {
-            e.stopPropagation();
-            e.preventDefault();
-            // 이 메시지가 아직 선택 안 됐으면 선택 먼저
-            const msgId = mesEl.getAttribute('mesid');
-            if (!selectedMsgs.has(msgId)) toggleSelect(mesEl, btn);
-            openCreatePopup();
+    // v2 -> v3: 문자열 필드 -> 태그 배열, 버릇+루틴 통합, 성별 추가, 소리 제거, 건강->민감정보
+    const toArray = (v) => {
+        if (Array.isArray(v)) return v;
+        const s = (v || '').trim();
+        return s ? [s] : [];
+    };
+    for (const id of Object.keys(settings.pets)) {
+        const p = settings.pets[id];
+        const mergedHabits = [...toArray(p.habits), ...toArray(p.routine)];
+        settings.pets[id] = {
+            id: p.id,
+            species: p.species,
+            name: p.name || '',
+            age: p.age || '',
+            breed: p.breed || '',
+            gender: p.gender || '',
+            size: p.size || '',
+            energy: p.energy || '',
+            likes: toArray(p.likes),
+            dislikes: toArray(p.dislikes),
+            habits: mergedHabits,
+            sensitive: p.sensitive || p.health || '',
+            episodes: p.episodes || [],
         };
-        if (window.PointerEvent) openBtn.addEventListener('pointerup', openHandler);
-        else {
-            openBtn.addEventListener('click', openHandler);
-            openBtn.addEventListener('touchend', openHandler, { passive: false });
-        }
-        extraBtns.prepend(openBtn);
     }
+    if (settings.rainbowBridgeProfile === undefined) settings.rainbowBridgeProfile = '';
+
+    settings.schemaVersion = SCHEMA_VERSION;
 }
 
-function toggleSelect(mesEl, btn) {
-    const msgId = mesEl.getAttribute('mesid');
-    if (!msgId) return;
-    if (selectedMsgs.has(msgId)) {
-        selectedMsgs.delete(msgId); mesEl.classList.remove('sc-selected');
-        btn.classList.remove('selected', 'fa-circle-check'); btn.classList.add('fa-circle');
-        if (firstSelectedId === msgId) firstSelectedId = null;
+function getSettings() {
+    const context = SillyTavern.getContext();
+
+    if (!context.extensionSettings[MODULE_NAME]) {
+        context.extensionSettings[MODULE_NAME] = structuredClone(defaultSettings);
+    }
+
+    const settings = context.extensionSettings[MODULE_NAME];
+    migrateIfNeeded(settings);
+
+    if (!settings.pets) settings.pets = {};
+    for (const id of Object.keys(settings.pets)) {
+        for (const field of Object.keys(EMPTY_PET_FIELDS)) {
+            if (settings.pets[id][field] === undefined) {
+                settings.pets[id][field] = structuredClone(EMPTY_PET_FIELDS[field]);
+            }
+        }
+    }
+    if (!settings.activePetByCharacter) settings.activePetByCharacter = {};
+    if (!settings.tags) settings.tags = structuredClone(defaultSettings.tags);
+    if (!Array.isArray(settings.tags.interaction)) settings.tags.interaction = structuredClone(defaultSettings.tags.interaction);
+    if (!Array.isArray(settings.tags.routine)) settings.tags.routine = structuredClone(defaultSettings.tags.routine);
+    if (!Array.isArray(settings.selectedTags)) settings.selectedTags = [];
+    if (settings.customNote === undefined) settings.customNote = '';
+    if (settings.oneShot === undefined) settings.oneShot = true;
+    if (settings.rainbowBridgeProfile === undefined) settings.rainbowBridgeProfile = '';
+
+    return settings;
+}
+
+// ---------- 캐릭터별 활성 펫 ----------
+
+function getCharacterKey() {
+    const context = SillyTavern.getContext();
+    if (context.groupId) return `group:${context.groupId}`;
+    const char = context.characters?.[context.characterId];
+    if (char?.avatar) return `char:${char.avatar}`;
+    if (context.name2) return `name:${context.name2}`;
+    return 'unknown';
+}
+
+function getActivePetId() {
+    const settings = getSettings();
+    const id = settings.activePetByCharacter[getCharacterKey()];
+    return id && settings.pets[id] ? id : null;
+}
+
+function setActivePetId(id) {
+    const context = SillyTavern.getContext();
+    const settings = getSettings();
+    settings.activePetByCharacter[getCharacterKey()] = id;
+    context.saveSettingsDebounced();
+}
+
+// ---------- 프롬프트 빌드 ----------
+
+const rotationState = {};
+
+function shuffle(arr) {
+    return [...arr].sort(() => Math.random() - 0.5);
+}
+
+// 완전 무작위 대신 "셔플백" 방식: 풀 전체를 한 번 섞어서 순서대로 소진하고,
+// 다 쓰면 다시 섞어서 반복한다. 특정 항목이 계속 안 뽑히거나 반복되는 걸 방지한다.
+function pickRotating(stateKey, pool, n) {
+    const cleanPool = (pool || []).map((x) => (x || '').trim()).filter(Boolean);
+    if (cleanPool.length === 0) return [];
+
+    const signature = cleanPool.join('§');
+    let state = rotationState[stateKey];
+    if (!state || state.signature !== signature) {
+        state = rotationState[stateKey] = { queue: shuffle(cleanPool), signature };
+    }
+
+    const picked = [];
+    for (let i = 0; i < n && i < cleanPool.length; i++) {
+        if (state.queue.length === 0) {
+            state.queue = shuffle(cleanPool);
+        }
+        picked.push(state.queue.pop());
+    }
+    return picked;
+}
+
+function collectBackgroundFacts(pet) {
+    const facts = [];
+    if (pet.age?.trim()) facts.push(`나이는 ${pet.age.trim()} 정도`);
+    if (pet.breed?.trim()) facts.push(`${pet.breed.trim()} 종`);
+    if (pet.gender) facts.push(pet.gender);
+    if (pet.size?.trim()) facts.push(`${pet.size.trim()} 체구`);
+    if (pet.energy?.trim()) facts.push(`평소 에너지는 ${pet.energy.trim()} 편`);
+    (pet.likes || []).forEach((t) => t?.trim() && facts.push(`${t.trim()}을(를) 좋아함`));
+    (pet.dislikes || []).forEach((t) => t?.trim() && facts.push(`${t.trim()}을(를) 싫어함`));
+    (pet.habits || []).forEach((t) => t?.trim() && facts.push(t.trim()));
+    return facts;
+}
+
+function buildInstructionText() {
+    const settings = getSettings();
+    const activeId = getActivePetId();
+    if (!activeId) return '';
+
+    const hasTags = settings.selectedTags && settings.selectedTags.length > 0;
+    const hasNote = (settings.customNote || '').trim().length > 0;
+    if (!hasTags && !hasNote) return '';
+
+    const pet = settings.pets[activeId];
+    const name = (pet.name || '').trim() || speciesLabel(pet.species);
+    const facts = collectBackgroundFacts(pet);
+    const episodes = pet.episodes || [];
+    const pool = [...facts, ...episodes];
+    const picked = pickRotating(activeId, pool, 2);
+
+    const lines = [
+        '[반려동물 등장 지시 — 시스템]',
+        `지금 새로 작성할 응답 한 번에만, "${name}"(${speciesLabel(pet.species)})이 자연스럽게 함께 있는 것으로 서술하라.`,
+        '이 장면의 시간과 장소를 바꾸지 말고, 지금 이 순간 안에서만 자연스럽게 등장시켜라.',
+    ];
+
+    if (hasTags) {
+        lines.push(`지금 반응 톤(참고용 키워드, 그대로 쓰지 말 것): ${settings.selectedTags.join(', ')}`);
+    }
+    if (picked.length) {
+        lines.push(`참고 배경(은근히 반영, 그대로 옮기지 말 것): ${picked.join(' / ')}`);
+    }
+    if ((pet.sensitive || '').trim() && Math.random() < 0.25) {
+        lines.push(`민감한 배경(아주 가끔만 참고, 조심스럽고 가볍게 스치듯 언급 가능 — 굳이 언급 안 해도 됨): ${pet.sensitive.trim()}`);
+    }
+    if (hasNote) {
+        lines.push(`이번 장면 상황(참고용, 그대로 옮기지 말고 자연스럽게 녹여낼 것): ${settings.customNote.trim()}`);
+    }
+
+    lines.push(
+        '금지 사항:',
+        '- 나이·품종·병명 등 사실 단어를 문장에 직접 쓰지 말 것.',
+        '- 위 반응 톤 단어를 그대로 감정 서술어로 쓰지 말 것 (예: "질투하며", "애교부리듯").',
+        '- 배경 정보나 상황 문장을 나열하거나 요약해서 설명하지 말 것.',
+        '- 이 지시문의 존재를 언급하거나, 다른 메모·OOC와 연결짓지 말 것.',
+        '- 이 지시는 오직 지금 새로 작성하는 이번 응답 한 번에만 적용된다. 이전 응답이나 과거 장면을 다시 쓰거나 요약하거나 수정하지 말 것.',
+        '- 시간을 앞으로 건너뛰거나(예: "잠시 후", "그날 저녁") 장면을 전환하지 말 것. 지금 진행 중인 순간에서 그대로 이어서 서술할 것.',
+        '나쁜 예 (금지): "신부전을 앓는 15살 슈나우저 믹스가 질투하며 다가왔다"',
+        '좋은 예 (허용): "작은 발소리가 들리더니, 말없이 다가와 발치에 몸을 기댔다"',
+        '위 좋은 예처럼, 정보에서 우러나온 짧고 구체적인 행동 하나만 자연스럽게 녹여내라.',
+        '장면 속 캐릭터나 사용자 페르소나가 이 행동에 짧게 반응하거나 상호작용해도 좋다. 다만 매번 그럴 필요는 없고, 넣더라도 한두 문장 이내로 자연스럽게.',
+    );
+
+    return lines.join('\n');
+}
+
+function updateExtensionPrompt() {
+    const context = SillyTavern.getContext();
+    const text = buildInstructionText();
+
+    context.setExtensionPrompt(
+        PROMPT_KEY,
+        text,
+        extension_prompt_types.IN_CHAT,
+        0,
+        false,
+        extension_prompt_roles.SYSTEM,
+    );
+}
+
+// ---------- 입력창 옆 단일 버튼 ----------
+
+function updateButtonUI() {
+    const settings = getSettings();
+    const $btn = $('#pet_summon_active');
+    if (!$btn.length) return;
+
+    const activeId = getActivePetId();
+    const pet = activeId ? settings.pets[activeId] : null;
+    const $icon = $btn.find('.ps-btn-icon');
+    $icon.attr('class', 'ps-btn-icon fa-solid');
+
+    if (pet) {
+        $icon.addClass(pet.species === 'cat' ? 'fa-cat' : 'fa-dog');
+        $btn.attr('title', `${(pet.name || '').trim() || speciesLabel(pet.species)} · 클릭해서 반응 방식 선택`);
     } else {
-        if (firstSelectedId !== null && selectedMsgs.size > 0) {
-            const allMes = [...document.querySelectorAll('#chat .mes')];
-            const ids = allMes.map(m => m.getAttribute('mesid')).filter(Boolean);
-            const idxA = ids.indexOf(firstSelectedId);
-            const idxB = ids.indexOf(msgId);
-            if (idxA !== -1 && idxB !== -1) {
-                const from = Math.min(idxA, idxB);
-                const to = Math.max(idxA, idxB);
-                for (let i = from; i <= to; i++) {
-                    const id = ids[i]; const el = allMes[i];
-                    const b = el?.querySelector('.sc-checkbox-btn');
-                    if (!selectedMsgs.has(id)) {
-                        selectedMsgs.add(id); el?.classList.add('sc-selected');
-                        b?.classList.add('selected', 'fa-circle-check'); b?.classList.remove('fa-circle');
-                    }
-                }
-                firstSelectedId = null; updateFloatBtn(); return;
-            }
-        }
-        selectedMsgs.add(msgId); mesEl.classList.add('sc-selected');
-        btn.classList.add('selected', 'fa-circle-check'); btn.classList.remove('fa-circle');
-        firstSelectedId = msgId;
-    }
-    updateFloatBtn();
-}
-
-function updateFloatBtn() {
-    let btn = document.getElementById('sc-float-btn');
-    if (!btn) {
-        btn = document.createElement('button');
-        btn.id = 'sc-float-btn';
-        btn.innerHTML = `<span>📸</span><span>장면 카드 만들기 (<span id="sc-count">0</span>개 선택)</span>`;
-        // pointerup 우선 사용, 구형 환경은 click/touchend fallback
-        if (window.PointerEvent) btn.addEventListener('pointerup', (e) => { e.preventDefault(); openCreatePopup(); });
-        else {
-            btn.addEventListener('click', openCreatePopup);
-            btn.addEventListener('touchend', (e) => { e.preventDefault(); openCreatePopup(); }, { passive: false });
-        }
-        document.body.appendChild(btn);
-    }
-    document.getElementById('sc-count').textContent = selectedMsgs.size;
-    btn.classList.toggle('visible', selectedMsgs.size >= 1);
-}
-
-function clearSelection() {
-    selectedMsgs.clear(); firstSelectedId = null;
-    document.querySelectorAll('#chat .mes.sc-selected').forEach(m => m.classList.remove('sc-selected'));
-    document.querySelectorAll('.sc-checkbox-btn.selected').forEach(b => {
-        b.classList.remove('selected', 'fa-circle-check'); b.classList.add('fa-circle');
-    });
-    updateFloatBtn();
-}
-
-function getChatMeta() {
-    let chatDate = null, chatLocation = null;
-    const sortedIds = [...selectedMsgs].sort((a, b) => Number(a) - Number(b));
-    if (ctx && ctx.chat) {
-        for (const msgId of sortedIds) {
-            const chatMsg = ctx.chat[Number(msgId)];
-            if (!chatMsg) continue;
-            const rawText = chatMsg.mes || '';
-            const m = rawText.match(/<infoblock>([\s\S]*?)<\/infoblock>/i);
-            if (m) {
-                const block = m[1];
-                if (!chatDate) { const d = block.match(/Date::\s*(.+)/i); if (d) chatDate = d[1].trim(); }
-                if (!chatLocation) { const l = block.match(/Location::\s*(.+)/i); if (l) chatLocation = l[1].trim(); }
-            }
-            if (chatDate && chatLocation) break;
-        }
-    }
-    if (!chatDate) {
-        for (const msgId of sortedIds) {
-            const mesEl = document.querySelector(`#chat .mes[mesid="${msgId}"]`);
-            if (!mesEl) continue;
-            const ts = mesEl.getAttribute('timestamp');
-            if (ts) { const d = new Date(Number(ts)); if (!isNaN(d.getTime())) { chatDate = d.toLocaleDateString('ko-KR'); break; } }
-        }
-    }
-    return { date: chatDate || new Date().toLocaleDateString('ko-KR'), location: chatLocation || null };
-}
-
-function getSelectedMessages() {
-    const msgs = [];
-    selectedMsgs.forEach(msgId => {
-        const mesEl = document.querySelector(`#chat .mes[mesid="${msgId}"]`);
-        if (!mesEl) return;
-        const isUser = mesEl.getAttribute('is_user') === 'true';
-        const name = mesEl.querySelector('.name_text')?.textContent?.trim() || (isUser ? 'User' : 'Char');
-
-        // ctx.chat 원본 텍스트 우선 사용 → substituteParams으로 {{char}}/{{user}} 매크로 치환
-        let text = '';
-        try {
-            const chatMsg = ctx?.chat?.[Number(msgId)];
-            if (chatMsg?.mes) {
-                text = ctx.substituteParams
-                    ? ctx.substituteParams(chatMsg.mes)
-                    : chatMsg.mes;
-            }
-        } catch(e) {
-            console.warn('[SC] getSelectedMessages substituteParams 오류:', e);
-        }
-        // fallback: DOM에서 텍스트 추출
-        if (!text) text = mesEl.querySelector('.mes_text')?.textContent?.trim() || '';
-
-        msgs.push({ isUser, name, text, msgId });
-    });
-    return msgs.sort((a, b) => Number(a.msgId) - Number(b.msgId));
-}
-
-function openCreatePopup() {
-    if (!settings.enabled) return;
-    const existing = document.getElementById('sc-create-popup');
-    if (existing) existing.remove();
-    const popup = document.createElement('div');
-    popup.id = 'sc-create-popup';
-    popup.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;height:100dvh;background:rgba(0,0,0,0.4);z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:32px;';
-    popup.innerHTML = `
-    <div id="sc-create-inner">
-      <div style="padding:20px 20px 0;display:flex;align-items:center;justify-content:space-between;">
-        <div style="font-size:18px;font-weight:700;color:#2a2a3a;">📸 장면 카드 만들기</div>
-        <button onclick="closeCreatePopup()" style="background:#f0f0f5;border:none;border-radius:50%;width:30px;height:30px;cursor:pointer;font-size:13px;color:#9898a8;box-shadow:${NEO_XS};">✕</button>
-      </div>
-      <div style="padding:14px 20px 0;">
-        <div style="font-size:12px;font-weight:700;color:#9898a8;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:8px;">선택된 메시지 ${selectedMsgs.size}개</div>
-        <div style="background:#f0f0f5;border-radius:13px;padding:10px 14px;margin-bottom:14px;max-height:120px;overflow-y:auto;box-shadow:${NEO_IN};">
-          <div style="font-size:13px;color:#5a5a7a;line-height:1.7;" id="sc-msg-text"></div>
-        </div>
-        <div style="font-size:12px;font-weight:700;color:#9898a8;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:8px;">카테고리 선택</div>
-        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:16px;" id="sc-tag-btns">
-          ${Object.entries(TAGS).map(([key, t]) => `
-            <button onclick="selectTag('${key}',this)" style="padding:6px 4px;border-radius:99px;border:none;background:#f0f0f5;color:#9898a8;font-size:12px;font-weight:500;cursor:pointer;font-family:'Pretendard','Noto Sans KR',sans-serif;box-shadow:${NEO_XS};text-align:center;" data-tag="${key}">${t.label}</button>
-          `).join('')}
-        </div>
-        <div id="sc-result" style="display:none;"></div>
-      </div>
-      <div style="padding:14px 20px 20px;">
-        <button id="sc-gen-btn" onclick="generateCard()" style="width:100%;padding:14px;border-radius:14px;border:none;background:#f0f0f5;color:#2a2a3a;font-size:16px;font-weight:700;cursor:pointer;font-family:'Pretendard','Noto Sans KR',sans-serif;box-shadow:${NEO_MD};">✨ AI로 카드 만들기</button>
-        <div style="height:0.5px;background:rgba(0,0,0,0.07);margin:12px 0;"></div>
-        <button onclick="extractMemoryItem()" style="width:100%;padding:13px 16px;border-radius:14px;border:none;background:#f0f0f5;cursor:pointer;font-family:'Pretendard','Noto Sans KR',sans-serif;display:flex;align-items:center;gap:12px;box-shadow:${NEO_SM};">
-          <div style="width:36px;height:36px;border-radius:10px;background:#fff8ee;display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0;box-shadow:${NEO_XS};">🎁</div>
-          <div style="text-align:left;">
-            <div style="font-size:14px;font-weight:600;color:#2a2a3a;">추억 아이템 추출</div>
-            <div style="font-size:12px;color:#9898a8;margin-top:2px;">이 장면에서 기억할 오브젝트를 AI가 찾아줘요</div>
-          </div>
-          <div style="font-size:16px;color:#c0c0d0;margin-left:auto;">›</div>
-        </button>
-        <div id="sc-item-result" style="display:none;margin-top:10px;"></div>
-      </div>
-    </div>`;
-    document.body.appendChild(popup);
-    popup.addEventListener('click', e => { if (e.target === popup) closeCreatePopup(); });
-    const msgs = getSelectedMessages();
-    document.getElementById('sc-msg-text').innerHTML = msgs
-        .map(m => `<div style="margin-bottom:4px;"><b style="color:${m.isUser?'#d48faa':'#6c5ce7'};font-size:12px;">${esc(m.name)}</b> <span style="color:#5a5a7a;">${esc(m.text.slice(0, 80))}${m.text.length > 80 ? '...' : ''}</span></div>`)
-        .join('');
-}
-
-function closeCreatePopup() {
-    document.getElementById('sc-create-popup')?.remove();
-    clearSelection();
-}
-
-let selectedTagKey = null;
-
-function selectTag(key, btn) {
-    selectedTagKey = key;
-    document.querySelectorAll('#sc-tag-btns button').forEach(b => {
-        b.style.color = '#9898a8';
-        b.style.boxShadow = NEO_XS;
-    });
-    const t = TAGS[key];
-    btn.style.color = t.color;
-    btn.style.boxShadow = NEO_IN;
-}
-
-async function generateCard() {
-    if (!selectedTagKey) { toastr.warning('카테고리를 선택해주세요!'); return; }
-    const genBtn = document.getElementById('sc-gen-btn');
-    genBtn.disabled = true; genBtn.textContent = '✨ AI가 카드를 만드는 중...';
-    const msgs = getSelectedMessages();
-    const conversation = msgs.map(m => `${m.name}: ${m.text}`).join('\n\n');
-    try {
-        const { generateRaw } = ctx;
-        if (!generateRaw) throw new Error('generateRaw를 사용할 수 없습니다.');
-        const systemPrompt = '명장면 카드를 만드는 AI. 지시한 형식을 정확히 따를 것.';
-        // 이미 사용된 곡 목록 주입 (다양성 확보)
-        const usedSongs = getCards()
-            .map(c => c.song?.title && c.song?.artist ? `${c.song.title} - ${c.song.artist}` : null)
-            .filter(Boolean);
-        const usedSongsNote = usedSongs.length
-            ? `\n\n=== 이미 사용된 노래 (반복 금지) ===\n${usedSongs.slice(0, 20).join('\n')}`
-            : '';
-        const userPrompt = (ctx.substituteParams ? ctx.substituteParams(settings.prompt) : settings.prompt)
-            + usedSongsNote
-            + `\n\n=== 선택된 대화 ===\n${conversation}`;
-        const raw = await generateRaw({ systemPrompt, prompt: userPrompt, streaming: false });
-        const card = parseCard(raw);
-        if (!card) throw new Error('카드 파싱 실패');
-        card.tag = selectedTagKey;
-        card.gradient = randomGradient();
-        const meta = getChatMeta();
-        // AI가 추출한 DATE/LOCATION 우선, 없으면 getChatMeta() fallback
-        card.date = (card.aiDate && card.aiDate !== '') ? card.aiDate : meta.date;
-        card.location = (card.aiLocation && card.aiLocation !== '') ? card.aiLocation : meta.location;
-        card.id = Date.now();
-        card.charName = msgs.find(m => !m.isUser)?.name || '';
-        card.userName = msgs.find(m => m.isUser)?.name || '';
-        renderCardPreview(card);
-    } catch(e) {
-        console.error(`[${EXT_NAME}]`, e);
-        toastr.error('카드 생성 실패: ' + e.message);
-        genBtn.disabled = false; genBtn.textContent = '✨ AI로 카드 만들기';
-    }
-}
-
-function parseCard(raw) {
-    if (!raw) return null;
-    const result = {};
-    const lines = raw.split('\n');
-    let descLines = [], inDesc = false;
-    for (const line of lines) {
-        if (line.startsWith('TITLE:')) { result.title = line.replace('TITLE:', '').trim(); inDesc = false; }
-        else if (line.startsWith('DATE:')) { inDesc = false; result.aiDate = line.replace('DATE:', '').trim(); }
-        else if (line.startsWith('LOCATION:')) { inDesc = false; result.aiLocation = line.replace('LOCATION:', '').trim(); }
-        else if (line.startsWith('DESC:')) { inDesc = true; const rest = line.replace('DESC:', '').trim(); if (rest) descLines.push(rest); }
-        else if (line.startsWith('THOUGHT:')) { inDesc = false; result.thought = line.replace('THOUGHT:', '').trim(); }
-        else if (line.startsWith('VIBE:')) { inDesc = false; result.vibes = line.replace('VIBE:', '').trim().split(',').map(v => v.trim()).filter(Boolean); }
-        else if (line.startsWith('ICON:')) { inDesc = false; result.icon = line.replace('ICON:', '').trim(); }
-        else if (line.startsWith('SONG:')) {
-            inDesc = false;
-            const parts = line.replace('SONG:', '').trim().split('|');
-            result.song = { title: parts[0]?.trim(), artist: parts[1]?.trim(), lyricEn: parts[2]?.trim(), lyricKo: parts[3]?.trim() };
-        }
-        else if (inDesc) descLines.push(line);
-    }
-    result.descLines = descLines;
-    result.desc = descLines.join('\n');
-    return result.title ? result : null;
-}
-
-function renderDescBubbles(descLines, charName, userName) {
-    if (!descLines || !descLines.length) return '';
-
-    // 앞뒤 따옴표 제거 헬퍼 (영어/한국어 모두)
-    function stripQuotes(t) {
-        return t.replace(/^["""'']+|["""'']+$/g, '').trim();
+        $icon.addClass('fa-paw');
+        $btn.attr('title', '마법봉 메뉴의 "천사에게"에서 이 캐릭터에 쓸 반려동물을 먼저 선택하세요');
     }
 
-    // koText 공통 스타일 — 이탤릭 + 진한 회색 13px
-    const KO = (t) => {
-        const cleaned = stripQuotes(t);
-        if (!cleaned) return '';
-        return `<span style="display:block;font-size:13px;color:#606070;font-style:italic;margin-top:5px;line-height:1.6;border-top:0.5px solid rgba(0,0,0,0.06);padding-top:5px;">${esc(cleaned)}</span>`;
-    };
-    // enText 따옴표도 제거
-    const EN = (t) => esc(stripQuotes(t));
-
-    // 말풍선 공통 베이스
-    const BUBBLE_BASE = `font-size:14.5px;line-height:1.65;padding:10px 14px;background:#f0f0f5;color:#2a2a3a;word-break:keep-all;box-shadow:${NEO_SM};`;
-
-    // NPC 방향 맵 (NPC 이름 → 'left'|'right')
-    const npcSideMap = {};
-    let npcSideCount = 0;
-    function getNpcSide(name) {
-        if (npcSideMap[name] === undefined) {
-            npcSideMap[name] = (npcSideCount % 2 === 0) ? 'left' : 'right';
-            npcSideCount++;
-        }
-        return npcSideMap[name];
-    }
-
-    // 연속 [narr] 줄 합치기를 위해 먼저 전처리
-    const processed = [];
-    for (const line of descLines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        if (trimmed.startsWith('[narr]')) {
-            const text = trimmed.replace(/^\[narr\]\s*/, '').trim();
-            if (!text) continue;
-            // 직전 항목도 narr이면 문단 합치기
-            if (processed.length > 0 && processed[processed.length - 1].type === 'narr') {
-                processed[processed.length - 1].text += ' ' + text;
-            } else {
-                processed.push({ type: 'narr', text });
-            }
-        } else {
-            processed.push({ type: 'raw', line: trimmed });
-        }
-    }
-
-    let html = '', prevType = null;
-
-    for (const item of processed) {
-        if (item.type === 'narr') {
-            // 서술 — 이탤릭 없음, 문단 형태
-            html += `<div style="font-size:14px;color:#5a5a7a;line-height:1.9;text-align:left;padding:7px 2px;">${esc(item.text)}</div>`;
-            prevType = 'narr';
-            continue;
-        }
-
-        const trimmed = item.line;
-
-        if (trimmed.startsWith('[thought]')) {
-            const text = trimmed.replace(/^\[thought\]\s*/, '').trim();
-            if (!text) continue;
-            const showName = prevType !== 'thought';
-            html += `
-            <div style="display:flex;flex-direction:column;align-items:flex-start;padding:2px 0;">
-              ${showName ? `<div style="font-size:11px;font-weight:700;padding:2px 10px;border-radius:99px;margin-bottom:4px;margin-left:4px;letter-spacing:0.04em;text-transform:uppercase;background:#f0f0f5;color:#6c5ce7;box-shadow:${NEO_XS};">${esc(charName || 'CHAR')}</div>` : ''}
-              <div style="font-size:13.5px;line-height:1.7;padding:10px 14px;max-width:88%;background:#f0f0f5;color:#6060a0;font-style:italic;border-radius:14px;word-break:keep-all;box-shadow:${NEO_IN};">${esc(text)}</div>
-            </div>`;
-            prevType = 'thought';
-
-        } else if (trimmed.startsWith('[char]')) {
-            const text = trimmed.replace(/^\[char\]\s*/, '').trim();
-            if (!text) continue;
-            const showName = prevType !== 'char';
-            const slashIdx = text.indexOf(' / ');
-            let enText = text, koText = '';
-            if (slashIdx !== -1) { enText = text.slice(0, slashIdx).trim(); koText = text.slice(slashIdx + 3).trim(); }
-            html += `
-            <div style="display:flex;flex-direction:column;align-items:flex-start;padding:2px 0;">
-              ${showName ? `<div style="font-size:11px;font-weight:700;padding:2px 10px;border-radius:99px;margin-bottom:4px;margin-left:4px;letter-spacing:0.04em;text-transform:uppercase;background:#f0f0f5;color:#6c5ce7;box-shadow:${NEO_XS};">${esc(charName || 'CHAR')}</div>` : ''}
-              <div style="${BUBBLE_BASE}max-width:88%;border-radius:18px 18px 18px 4px;">
-                ${EN(enText)}${koText ? KO(koText) : ''}
-              </div>
-            </div>`;
-            prevType = 'char';
-
-        } else if (trimmed.startsWith('[user]')) {
-            const text = trimmed.replace(/^\[user\]\s*/, '').trim();
-            if (!text) continue;
-            const showName = prevType !== 'user';
-            const slashIdx = text.indexOf(' / ');
-            let enText = text, koText = '';
-            if (slashIdx !== -1) { enText = text.slice(0, slashIdx).trim(); koText = text.slice(slashIdx + 3).trim(); }
-            html += `
-            <div style="display:flex;flex-direction:column;align-items:flex-end;padding:2px 0;">
-              ${showName ? `<div style="font-size:11px;font-weight:700;padding:2px 10px;border-radius:99px;margin-bottom:4px;margin-right:4px;letter-spacing:0.04em;text-transform:uppercase;background:#f0f0f5;color:#d48faa;box-shadow:${NEO_XS};">${esc(userName || 'USER')}</div>` : ''}
-              <div style="${BUBBLE_BASE}max-width:88%;border-radius:18px 18px 4px 18px;">
-                ${EN(enText)}${koText ? KO(koText) : ''}
-              </div>
-            </div>`;
-            prevType = 'user';
-
-        } else if (/^\[npc:[^\]]+\]/.test(trimmed)) {
-            const npcMatch = trimmed.match(/^\[npc:([^\]]+)\]\s*(.*)/);
-            if (!npcMatch) continue;
-            const npcName = npcMatch[1].trim();
-            const text = npcMatch[2].trim();
-            if (!text) continue;
-            const side = getNpcSide(npcName);
-            const isRight = side === 'right';
-            const showName = prevType !== `npc:${npcName}`;
-            const slashIdx = text.indexOf(' / ');
-            let enText = text, koText = '';
-            if (slashIdx !== -1) { enText = text.slice(0, slashIdx).trim(); koText = text.slice(slashIdx + 3).trim(); }
-            const alignStyle = isRight ? 'align-items:flex-end;' : 'align-items:flex-start;';
-            const badgeMargin = isRight ? 'margin-right:4px;' : 'margin-left:4px;';
-            const bubbleRadius = isRight ? '18px 18px 4px 18px' : '18px 18px 18px 4px';
-            const borderStyle = isRight
-                ? 'border-right:2.5px solid rgba(142,142,170,0.4);'
-                : 'border-left:2.5px solid rgba(142,142,170,0.4);';
-            html += `
-            <div style="display:flex;flex-direction:column;${alignStyle}padding:2px 0;margin:0 18px;">
-              ${showName ? `<div style="font-size:11px;font-weight:700;padding:2px 10px;border-radius:99px;margin-bottom:4px;${badgeMargin}letter-spacing:0.04em;background:#f0f0f5;color:#8e8eaa;box-shadow:${NEO_XS};">${esc(npcName)}</div>` : ''}
-              <div class="sc-bubble-char" style="${BUBBLE_BASE}max-width:80%;border-radius:${bubbleRadius};${borderStyle}">
-                ${EN(enText)}${koText ? KO(koText) : ''}
-              </div>
-            </div>`;
-            prevType = `npc:${npcName}`;
-
-        } else if (trimmed) {
-            // 태그 없는 줄 — narr로 처리, 이탤릭 없음
-            html += `<div style="font-size:14px;color:#5a5a7a;line-height:1.9;text-align:left;padding:7px 2px;">${esc(trimmed)}</div>`;
-            prevType = 'narr';
-        }
-    }
-    return html;
+    const armed = !!((settings.selectedTags && settings.selectedTags.length) || (settings.customNote || '').trim());
+    $btn.toggleClass('armed', armed);
 }
 
-function renderMusicWidget(song) {
-    if (!song || !song.title) return '';
-    // 한국어 노래 감지 — lyricEn 자리에 한국어가 있으면 번역 줄 생략, 이탤릭 없음
-    const isKorean = /[가-힣]/.test(song.lyricEn || '');
-    const lyricHtml = song.lyricEn
-        ? isKorean
-            ? `<div style="font-size:13px;color:#2a2a3a;line-height:1.7;">${esc(song.lyricEn)}</div>`
-            : `<div style="font-size:13px;color:#2a2a3a;font-style:italic;line-height:1.7;">${esc(song.lyricEn)}</div>
-               ${song.lyricKo ? `<div style="font-size:12px;color:#9898b0;margin-top:3px;line-height:1.6;">${esc(song.lyricKo)}</div>` : ''}`
-        : '';
-    return `
-    <div style="margin:18px 0 0;border-radius:16px;background:#f0f0f5;padding:12px 14px;box-shadow:${NEO_IN};">
-      <div style="font-size:14px;font-weight:700;color:#2a2a3a;">${esc(song.title)}</div>
-      <div style="font-size:11px;color:#9898b0;margin-top:1px;margin-bottom:7px;">${esc(song.artist || '')}</div>
-      <div class="sc-wave-container" style="display:flex;align-items:center;justify-content:center;gap:2px;height:24px;margin-bottom:8px;">
-        ${[4,6,11,17,22,22,17,12,8,4,4,4,8,12,17,22,22,17,11,6,4].map((h,i) => `<div class="sc-wave-bar" style="width:2px;height:${h}px;border-radius:99px;background:rgba(108,92,231,0.4);animation:scWave 1.2s ease-in-out infinite;animation-delay:${[0,.1,.2,.3,.35,.4,.45,.3,.2,.15,.1,.15,.2,.3,.45,.4,.35,.3,.2,.1,0][i]}s;"></div>`).join('')}
-      </div>
-      <div style="border-top:0.5px solid rgba(0,0,0,0.07);padding-top:9px;">${lyricHtml}</div>
-    </div>`;
+function clearArmed() {
+    const context = SillyTavern.getContext();
+    const settings = getSettings();
+    settings.selectedTags = [];
+    settings.customNote = '';
+    updateExtensionPrompt();
+    updateButtonUI();
+    context.saveSettingsDebounced();
+    toastr.info('적용이 취소되었습니다.', '천사에게');
 }
 
-function renderCardHTML(card, tag, charName, userName) {
-    return `
-    <div style="background:#f0f0f5;border-radius:24px;overflow:hidden;">
-      <div style="padding:24px 18px 0;">
-        <div style="display:flex;justify-content:center;margin-bottom:14px;">
-          <div style="width:68px;height:68px;border-radius:50%;background:#f0f0f5;box-shadow:${NEO_MD};display:flex;align-items:center;justify-content:center;font-size:28px;">${esc(card.icon||'✨')}</div>
-        </div>
-        <div style="text-align:center;margin-bottom:10px;">
-          <div style="font-size:21px;font-weight:700;color:#2a2a3a;letter-spacing:-0.5px;line-height:1.35;">${esc(card.title)}</div>
-          <div style="font-size:12px;color:#9898a8;margin-top:5px;">${esc(card.date)}${card.location ? ' · ' + esc(card.location) : ''}</div>
-        </div>
-        <div style="display:block;text-align:center;margin-bottom:16px;">
-          <span style="display:inline-flex;align-items:center;border-radius:99px;padding:4px 13px;font-size:12px;font-weight:700;color:${esc(tag.color)};background:#f0f0f5;box-shadow:${NEO_XS};white-space:nowrap;margin:2px 3px;">${esc(tag.label)}</span>
-          ${(card.vibes||[]).map(v=>`<span style="display:inline-flex;align-items:center;border-radius:99px;padding:4px 13px;font-size:12px;color:#7878a0;background:#f0f0f5;box-shadow:${NEO_XS};white-space:nowrap;margin:2px 3px;">${esc(v)}</span>`).join('')}
-        </div>
-        <div style="height:0.5px;background:rgba(0,0,0,0.07);"></div>
-      </div>
-      <div style="padding:8px 16px 16px;display:flex;flex-direction:column;gap:2px;">
-        ${renderDescBubbles(card.descLines, charName, userName)}
-        ${renderMusicWidget(card.song)}
-      </div>
-    </div>`;
-}
+function injectButtons() {
+    if ($('#pet_summon_active').length) return;
 
-function renderCardPreview(card) {
-    const resultEl = document.getElementById('sc-result');
-    const genBtn = document.getElementById('sc-gen-btn');
-    const tag = TAGS[card.tag];
-    resultEl.style.display = 'block';
-    resultEl.innerHTML = `
-    <div style="margin:0 0 14px;">
-      <div style="font-size:12px;font-weight:700;color:#9898a8;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:10px;">생성된 카드 미리보기</div>
-      <div id="sc-card-preview-${card.id}">${renderCardHTML(card, tag, card.charName, card.userName)}</div>
-      <div style="display:flex;gap:8px;margin-top:10px;">
-        <button onclick="closeCreatePopup()" style="flex:1;padding:12px;border-radius:14px;border:none;background:#f0f0f5;font-size:13px;color:#2a2a3a;font-weight:500;cursor:pointer;font-family:inherit;box-shadow:${NEO_SM};">취소</button>
-        <button onclick="retryGenerateCard()" style="flex:1;padding:12px;border-radius:14px;border:none;background:#f0f0f5;font-size:13px;color:#2a2a3a;font-weight:600;cursor:pointer;font-family:inherit;box-shadow:${NEO_SM};">다시 생성</button>
-        <button onclick="saveCardToGallery(${card.id})" style="flex:1.5;padding:12px;border-radius:14px;border:none;background:#f0f0f5;font-size:13px;color:#6c5ce7;font-weight:700;cursor:pointer;font-family:inherit;box-shadow:${NEO_SM};">저장</button>
-        <button onclick="saveCardAsImage('sc-card-preview-${card.id}')" style="flex:1.5;padding:12px;border-radius:14px;border:none;background:#f0f0f5;font-size:13px;color:#2a2a3a;font-weight:700;cursor:pointer;font-family:inherit;box-shadow:${NEO_SM};">이미지</button>
-      </div>
-    </div>`;
-    genBtn.style.display = 'none';
-    window._sc_pending_card = card;
-}
+    const $btn = $('<div id="pet_summon_active" class="pet-summon-btn interactable" tabindex="0"></div>');
+    const $icon = $('<i class="ps-btn-icon fa-solid fa-paw"></i>');
+    const $cancel = $('<span class="ps-cancel-badge" title="적용 취소"></span>');
+    $btn.append($icon).append($cancel);
 
-function retryGenerateCard() {
-    const resultEl = document.getElementById('sc-result');
-    const genBtn = document.getElementById('sc-gen-btn');
-    if (resultEl) { resultEl.style.display = 'none'; resultEl.innerHTML = ''; }
-    if (genBtn) { genBtn.style.display = 'block'; genBtn.disabled = false; genBtn.textContent = '✨ AI로 카드 만들기'; }
-    window._sc_pending_card = null;
-}
+    // 클릭 핸들러는 이 요소에 직접 붙이지 않고 document에 위임한다 (boot() 참고).
+    // 모바일 등에서 이 요소가 재생성되는 경우에도 계속 동작하게 하기 위함이다.
 
-function saveCardToGallery(id) {
-    const card = window._sc_pending_card;
-    if (!card) return;
-    card.pinned = false;
-    const cards = getCards();
-    cards.unshift(card);
-    saveCards(cards);
-    toastr.success('갤러리에 저장됐어요! 📸');
-    document.getElementById('sc-create-popup')?.remove();
-    clearSelection();
-}
-
-function togglePin(cardId) {
-    const cards = getCards();
-    const card = cards.find(c => c.id === cardId);
-    if (!card) return;
-    const pinnedCount = cards.filter(c => c.pinned).length;
-    if (!card.pinned && pinnedCount >= PIN_LIMIT) {
-        toastr.warning(`핀은 최대 ${PIN_LIMIT}개까지 가능해요!`);
+    if ($('#rightSendForm').length) {
+        $('#rightSendForm').prepend($btn);
+    } else if ($('#send_form').length) {
+        $('#send_form').prepend($btn);
+    } else {
+        console.warn('[PetSummoner] 입력창 영역을 찾지 못해 버튼을 추가하지 못했습니다.');
         return;
     }
-    card.pinned = !card.pinned;
-    saveCards(cards);
-    injectMemoryPrompt();
-    const pinBtn = document.getElementById(`sc-pin-${cardId}`);
-    if (pinBtn) {
-        pinBtn.textContent = card.pinned ? '📌' : '📍';
-        pinBtn.title = card.pinned ? '핀 해제' : '핀 고정';
-        pinBtn.style.boxShadow = card.pinned ? NEO_IN : NEO_XS;
-    }
-    const pinBadge = document.getElementById(`sc-pin-badge-${cardId}`);
-    if (pinBadge) pinBadge.style.display = card.pinned ? 'inline' : 'none';
-    toastr.success(card.pinned ? '📌 AI가 이 장면을 기억해요!' : '핀을 해제했어요');
+
+    updateButtonUI();
 }
 
-function injectMemoryPrompt() {
-    try {
-        if (!ctx?.setExtensionPrompt) return;
-        const charName = getCurrentCharName().split('_')[0];
-        const pinnedCards = getCards().filter(c => c.pinned);
-        const pinnedItems = getMemoryItems().filter(i => i.pinned);
+// ---------- 태그 선택 팝업 (커스텀 모달) ----------
 
-        // 둘 다 없으면 프롬프트 비우기
-        if (pinnedCards.length === 0 && pinnedItems.length === 0) {
-            ctx.setExtensionPrompt('sc_memory', '', 1, 0);
+function closeTagPopup() {
+    document.getElementById('ps_tag_overlay')?.remove();
+}
+
+function openTagPopup() {
+    const settings = getSettings();
+    const activeId = getActivePetId();
+
+    if (!activeId) {
+        toastr.warning('마법봉 메뉴의 "천사에게"에서 이 캐릭터에 쓸 반려동물을 먼저 선택해주세요.', '천사에게');
+        return;
+    }
+    const stale = document.getElementById('ps_tag_overlay');
+    if (stale) stale.remove();
+
+    try {
+        const mobile = isMobile();
+        const pet = settings.pets[activeId];
+        const name = (pet.name || '').trim() || speciesLabel(pet.species);
+        const icon = pet.species === 'cat' ? 'fa-cat' : 'fa-dog';
+        const selected = new Set(settings.selectedTags || []);
+
+        function renderGroup(list) {
+            return list.map((tag) => {
+                const cls = selected.has(tag) ? 'petsum-pill active' : 'petsum-pill';
+                return `<span class="${cls}" data-tag="${escapeAttr(tag)}">${escapeHtml(tag)}</span>`;
+            }).join('');
+        }
+
+        const overlay = document.createElement('div');
+        overlay.id = 'ps_tag_overlay';
+        overlay.className = `ps-overlay ${mobile ? 'ps-mobile' : 'ps-desktop'}`;
+
+        const box = document.createElement('div');
+        box.id = 'ps_tag_box';
+        box.className = `ps-box ${mobile ? 'ps-mobile' : 'ps-desktop-sm'}`;
+        box.innerHTML = `
+            <div class="ps-modal-body">
+                ${mobile ? '<div class="ps-sheet-handle"></div>' : ''}
+                <div class="ps-tagpopup-header"><i class="fa-solid ${icon}"></i>${escapeHtml(name)}이(가) 지금 어떻게 반응할까요</div>
+                <p class="ps-tagpopup-label">상호작용 방식</p>
+                <div class="ps-pill-row">${renderGroup(settings.tags.interaction)}</div>
+                <p class="ps-tagpopup-label">함께하는 루틴</p>
+                <div class="ps-pill-row">${renderGroup(settings.tags.routine)}</div>
+                <p class="ps-tagpopup-hint">루틴 태그는 지금 장면과 맞을 때만 선택하세요 (예: 실내 대화 중엔 산책하기보다 곁에 있어주기).</p>
+                <p class="ps-tagpopup-label">직접 입력 (선택)</p>
+                <textarea id="ps_tag_custom" class="ps-tagpopup-input" rows="1" placeholder="예: 산책시킨다"></textarea>
+                <p class="ps-tagpopup-hint">태그·문장은 그대로 옮겨지지 않고, 참고해서 자연스럽게 반영돼요.</p>
+            </div>
+            <div class="ps-modal-footer">
+                <button type="button" class="ps-btn-ghost" id="ps_tag_cancel">취소</button>
+                <button type="button" class="ps-btn-solid" id="ps_tag_apply">적용</button>
+            </div>
+        `;
+
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+
+        box.querySelector('#ps_tag_custom').value = settings.customNote || '';
+
+        box.querySelectorAll('.petsum-pill').forEach((el) => {
+            addTapListener(el, () => {
+                const tag = el.getAttribute('data-tag');
+                el.classList.toggle('active');
+                if (selected.has(tag)) selected.delete(tag); else selected.add(tag);
+            });
+        });
+
+        addTapListener(overlay, (e) => {
+            if (e.target === overlay) closeTagPopup();
+        });
+        addTapListener(box.querySelector('#ps_tag_cancel'), closeTagPopup);
+        addTapListener(box.querySelector('#ps_tag_apply'), () => {
+            const context = SillyTavern.getContext();
+            settings.selectedTags = Array.from(selected);
+            settings.customNote = box.querySelector('#ps_tag_custom').value;
+            updateExtensionPrompt();
+            updateButtonUI();
+            context.saveSettingsDebounced();
+            if (settings.selectedTags.length || settings.customNote.trim()) {
+                toastr.info('다음 응답에 반영됩니다.', '천사에게');
+            }
+            closeTagPopup();
+        });
+    } catch (error) {
+        console.error('[PetSummoner] 태그 팝업을 여는 데 실패했습니다:', error);
+        document.getElementById('ps_tag_overlay')?.remove();
+        toastr.error('태그 창을 여는 데 실패했어요. 콘솔(F12)을 확인해주세요.', '천사에게');
+    }
+}
+
+// ---------- 마법봉 메뉴 항목 ----------
+
+function injectMenuItem() {
+    if ($('#pet_summoner_menu_item').length) return;
+
+    const $item = $(
+        '<div id="pet_summoner_menu_item" class="list-group-item flex-container flexGap5 interactable" tabindex="0">' +
+        '<i class="fa-solid fa-paw"></i><span>천사에게</span></div>',
+    );
+    // 클릭 핸들러는 document에 위임한다 (boot() 참고).
+
+    const $menu = $('#extensionsMenu');
+    if ($menu.length) {
+        $menu.append($item);
+    } else {
+        console.warn('[PetSummoner] 확장 메뉴(#extensionsMenu)를 찾지 못했습니다.');
+    }
+}
+
+// ---------- 메인 패널 내비게이션 ----------
+
+// 화면 내비게이션 상태는 JS 변수 대신 모달 DOM 요소(dataset)에 저장한다.
+// 확장 스크립트가 어떤 이유로든 다시 로드되어 모듈이 두 번 평가되는 경우에도
+// (예: 페이지를 완전히 새로고침하지 않고 반복 테스트한 경우) 상태가 서로 어긋나지 않도록 하기 위함이다.
+function getScreenStack() {
+    const box = document.getElementById('ps_main_box');
+    if (!box) return ['home'];
+    try {
+        const stack = JSON.parse(box.dataset.screenStack || '["home"]');
+        return Array.isArray(stack) && stack.length ? stack : ['home'];
+    } catch {
+        return ['home'];
+    }
+}
+
+function setScreenStack(stack) {
+    const box = document.getElementById('ps_main_box');
+    if (box) box.dataset.screenStack = JSON.stringify(stack);
+}
+
+function getRainbowSelectedPetId() {
+    return document.getElementById('ps_main_box')?.dataset.rainbowPetId || null;
+}
+
+function setRainbowSelectedPetId(id) {
+    const box = document.getElementById('ps_main_box');
+    if (box) box.dataset.rainbowPetId = id || '';
+}
+
+function currentTopScreen() {
+    const stack = getScreenStack();
+    return stack[stack.length - 1] || 'home';
+}
+
+function pushScreen(screen) {
+    const stack = getScreenStack();
+    stack.push(screen);
+    setScreenStack(stack);
+    renderScreen(screen);
+}
+
+function popScreen() {
+    const stack = getScreenStack();
+    if (stack.length > 1) {
+        stack.pop();
+        setScreenStack(stack);
+        renderScreen(currentTopScreen());
+    }
+}
+
+function updateModalHeader(screen) {
+    const titles = {
+        home: '천사에게',
+        dogs: '강아지',
+        cats: '고양이',
+        tags: '태그',
+        'rainbow-pick': '무지개다리',
+        'rainbow-diary': '무지개다리',
+    };
+    $('#ps_main_title').text(titles[screen] || '천사에게');
+    $('#ps_main_back').toggle(screen !== 'home');
+}
+
+function closeMainPanel() {
+    unbindPanelEvents();
+    document.getElementById('ps_main_overlay')?.remove();
+}
+
+async function openMainPanel() {
+    // 이전에 뭔가 실패해서 오버레이가 남아있는 상태로 걸려있을 수 있으니,
+    // 조용히 무시하지 말고 정리 후 다시 새로 연다.
+    const stale = document.getElementById('ps_main_overlay');
+    if (stale) {
+        unbindPanelEvents();
+        stale.remove();
+    }
+
+    try {
+        const mobile = isMobile();
+
+        const overlay = document.createElement('div');
+        overlay.id = 'ps_main_overlay';
+        overlay.className = `ps-overlay ${mobile ? 'ps-mobile' : 'ps-desktop'}`;
+
+        const box = document.createElement('div');
+        box.id = 'ps_main_box';
+        box.className = `ps-box ${mobile ? 'ps-mobile' : 'ps-desktop'}`;
+        box.innerHTML = `
+            <div class="ps-modal-header">
+                <i class="fa-solid fa-chevron-left ps-modal-back" id="ps_main_back" style="display:none"></i>
+                <div class="ps-modal-header-icon"><i class="fa-solid fa-paw"></i></div>
+                <span class="ps-modal-title" id="ps_main_title">천사에게</span>
+                <i class="fa-solid fa-xmark ps-modal-close" id="ps_main_close"></i>
+            </div>
+            ${mobile ? '<div class="ps-sheet-handle"></div>' : ''}
+            <div class="ps-modal-body" id="ps_main_body"></div>
+        `;
+
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+
+        addTapListener(overlay, (e) => {
+            if (e.target === overlay) closeMainPanel();
+        });
+        addTapListener(box.querySelector('#ps_main_close'), closeMainPanel);
+
+        bindPanelEvents();
+        box.dataset.screenStack = JSON.stringify(['home']);
+        box.dataset.rainbowPetId = '';
+        renderScreen('home');
+    } catch (error) {
+        console.error('[PetSummoner] 메인 패널을 여는 데 실패했습니다:', error);
+        document.getElementById('ps_main_overlay')?.remove();
+        toastr.error('패널을 여는 데 실패했어요. 콘솔(F12)을 확인해주세요.', '천사에게');
+    }
+}
+
+function renderScreen(screen) {
+    const $body = $('#ps_main_body');
+    if (!$body.length) return;
+    updateModalHeader(screen);
+
+    if (screen === 'home') {
+        $body.html(homeScreenHtml());
+        return;
+    }
+
+    if (screen === 'dogs' || screen === 'cats') {
+        const species = screen === 'dogs' ? 'dog' : 'cat';
+        $body.html(petListScreenHtml(species));
+        const settings = getSettings();
+        Object.keys(settings.pets).filter((id) => settings.pets[id].species === species).forEach((id) => {
+            $(`select.ps-pet-field[data-pet-id="${id}"][data-field="energy"]`).val(settings.pets[id].energy || '');
+            $(`select.ps-pet-field[data-pet-id="${id}"][data-field="gender"]`).val(settings.pets[id].gender || '');
+            renderEpisodesFor(id);
+        });
+        return;
+    }
+
+    if (screen === 'tags') {
+        $body.html(tagsScreenHtml());
+        renderTagManager('interaction');
+        renderTagManager('routine');
+        return;
+    }
+
+    if (screen === 'rainbow-pick') {
+        $body.html(rainbowPickScreenHtml());
+        return;
+    }
+
+    if (screen === 'rainbow-diary') {
+        const settings = getSettings();
+        const pet = settings.pets[getRainbowSelectedPetId()];
+        if (!pet) {
+            popScreen();
             return;
         }
-
-        let prompt = '';
-
-        // 명장면 카드
-        if (pinnedCards.length > 0) {
-            prompt += `[${charName}와의 명장면 기억 - 총 ${pinnedCards.length}개]\n`;
-            pinnedCards.forEach(card => {
-                const tag = TAGS[card.tag] || { label: card.tag };
-                prompt += `• ${card.title} (${tag.label}`;
-                if (card.date) prompt += ` / ${card.date}`;
-                if (card.location) prompt += ` · ${card.location}`;
-                prompt += `)`;
-                if (card.thought) prompt += `\n  └ ${card.thought}`;
-                prompt += '\n';
-            });
-        }
-
-        // 추억 아이템 — 압축 요약 (한 줄)
-        if (pinnedItems.length > 0) {
-            const itemSummary = pinnedItems
-                .map(i => {
-                    const meaning = i.meaning ? i.meaning.slice(0, 30).replace(/\n/g, ' ') : '';
-                    return `${i.name}(${i.giver||''}${meaning ? ', ' + meaning : ''})`;
-                })
-                .join(' · ');
-            prompt += `[추억 아이템] ${itemSummary}\n`;
-        }
-
-        ctx.setExtensionPrompt('sc_memory', prompt.trim(), 1, 0);
-    } catch(e) { console.warn('[SC] injectMemoryPrompt 오류:', e); }
+        $body.html(rainbowDiaryScreenHtml(pet));
+        populateProfileSelect();
+    }
 }
 
-async function saveCardAsImage(targetId) {
-    const el = document.getElementById(targetId);
-    if (!el) { toastr.error('카드를 찾을 수 없어요.'); return; }
+// ---------- 화면 HTML 빌더 ----------
 
-    // iOS/Android 감지 — 모바일은 html2canvas, PC는 dom-to-image-more
-    const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+function homeScreenHtml() {
+    const settings = getSettings();
+    const dogCount = Object.values(settings.pets).filter((p) => p.species === 'dog').length;
+    const catCount = Object.values(settings.pets).filter((p) => p.species === 'cat').length;
 
-    // 파형 애니메이션 정지
-    const waveBars = el.querySelectorAll('.sc-wave-bar');
-    waveBars.forEach(bar => {
-        bar.style.animationPlayState = 'paused';
-        bar.style.animation = 'none';
-        bar.style.transform = 'none';
-        bar.style.opacity = '0.55';
+    return `
+        <div class="ps-menu-row" data-nav="dogs">
+            <div class="ps-menu-icon"><i class="fa-solid fa-dog"></i></div>
+            <div class="ps-menu-text"><p class="ps-menu-title">강아지</p><p class="ps-menu-sub">${dogCount}마리 저장됨</p></div>
+            <i class="fa-solid fa-chevron-right ps-menu-chevron"></i>
+        </div>
+        <div class="ps-menu-row" data-nav="cats">
+            <div class="ps-menu-icon"><i class="fa-solid fa-cat"></i></div>
+            <div class="ps-menu-text"><p class="ps-menu-title">고양이</p><p class="ps-menu-sub">${catCount}마리 저장됨</p></div>
+            <i class="fa-solid fa-chevron-right ps-menu-chevron"></i>
+        </div>
+        <div class="ps-menu-row" data-nav="tags">
+            <div class="ps-menu-icon"><i class="fa-solid fa-tag"></i></div>
+            <div class="ps-menu-text"><p class="ps-menu-title">태그</p><p class="ps-menu-sub">상호작용 · 루틴 관리</p></div>
+            <i class="fa-solid fa-chevron-right ps-menu-chevron"></i>
+        </div>
+        <div class="ps-menu-row ps-menu-row-warm" data-nav="rainbow-pick">
+            <div class="ps-menu-icon ps-menu-icon-warm"><i class="fa-solid fa-rainbow"></i></div>
+            <div class="ps-menu-text"><p class="ps-menu-title">무지개다리</p><p class="ps-menu-sub">떠난 아이에게 짧은 인사</p></div>
+            <i class="fa-solid fa-chevron-right ps-menu-chevron"></i>
+        </div>
+
+        <div class="ps-row-toggle">
+            <span>입력창 버튼에서 태그 적용 후, 응답 1회만 반영하고 자동 해제</span>
+            <label class="ps-toggle">
+                <input type="checkbox" id="ps_oneshot" ${settings.oneShot ? 'checked' : ''} />
+                <span class="ps-toggle-track"></span>
+            </label>
+        </div>
+
+        <button id="ps_reset_all" class="ps-btn-reset" type="button">전체 초기화</button>
+    `;
+}
+
+function tagPillsHtml(petId, field, items) {
+    return (items || []).map((t) => (
+        `<span class="petsum-pill ps-pet-tag-pill" data-pet-id="${petId}" data-field="${field}" data-tag="${escapeAttr(t)}">${escapeHtml(t)} <i class="fa-solid fa-xmark ps-pet-tag-remove"></i></span>`
+    )).join('');
+}
+
+function tagListHtml(petId, field, items) {
+    return `<div class="ps-pill-row" data-pet-id="${petId}" data-field="${field}">${tagPillsHtml(petId, field, items)}</div><input type="text" class="text_pole ps-pet-tag-input" data-pet-id="${petId}" data-field="${field}" placeholder="+ 입력 후 Enter" />`;
+}
+
+function refreshPetTagPills(petId, field) {
+    const settings = getSettings();
+    const pet = settings.pets[petId];
+    if (!pet) return;
+    const $row = $(`.ps-pill-row[data-pet-id="${petId}"][data-field="${field}"]`);
+    if ($row.length) $row.html(tagPillsHtml(petId, field, pet[field]));
+}
+
+function petCardHtml(pet, activeId) {
+    const icon = pet.species === 'cat' ? 'fa-cat' : 'fa-dog';
+    const isActive = pet.id === activeId;
+    const title = escapeHtml((pet.name || '').trim() || speciesLabel(pet.species));
+
+    return `
+    <div class="ps-card" data-pet-id="${pet.id}">
+        <div class="inline-drawer">
+            <div class="inline-drawer-toggle inline-drawer-header ps-head">
+                <i class="fa-solid ${icon}"></i>
+                <span class="ps-head-title">${title}</span>
+                <label class="ps-active-radio">
+                    <input type="radio" name="ps_active_pet_radio" class="ps-pet-activate" data-pet-id="${pet.id}" ${isActive ? 'checked' : ''} /> 이 캐릭터
+                </label>
+                <i class="fa-solid fa-trash ps-pet-delete" data-pet-id="${pet.id}" title="라이브러리에서 삭제"></i>
+                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content ps-fields" style="display:none;">
+                <div class="ps-grid2">
+                    <div class="ps-field"><label>이름</label><input type="text" class="text_pole ps-pet-field" data-pet-id="${pet.id}" data-field="name" value="${escapeAttr(pet.name)}" placeholder="예: 윌리엄" /></div>
+                    <div class="ps-field"><label>나이</label><input type="text" class="text_pole ps-pet-field" data-pet-id="${pet.id}" data-field="age" value="${escapeAttr(pet.age)}" placeholder="예: 7살" /></div>
+                    <div class="ps-field"><label>품종</label><input type="text" class="text_pole ps-pet-field" data-pet-id="${pet.id}" data-field="breed" value="${escapeAttr(pet.breed)}" placeholder="선택 입력" /></div>
+                    <div class="ps-field">
+                        <label>성별</label>
+                        <select class="text_pole ps-pet-field" data-pet-id="${pet.id}" data-field="gender">
+                            <option value="">선택 안 함</option>
+                            <option value="수컷">수컷</option>
+                            <option value="암컷">암컷</option>
+                        </select>
+                    </div>
+                    <div class="ps-field"><label>크기 · 체형</label><input type="text" class="text_pole ps-pet-field" data-pet-id="${pet.id}" data-field="size" value="${escapeAttr(pet.size)}" placeholder="선택 입력" /></div>
+                    <div class="ps-field">
+                        <label>에너지 레벨</label>
+                        <select class="text_pole ps-pet-field" data-pet-id="${pet.id}" data-field="energy">
+                            <option value="">선택 안 함</option>
+                            <option value="차분함">차분함</option>
+                            <option value="보통">보통</option>
+                            <option value="활발함">활발함</option>
+                            <option value="매우 활발함">매우 활발함</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="ps-field">
+                    <label>좋아하는 것</label>
+                    ${tagListHtml(pet.id, 'likes', pet.likes)}
+                </div>
+                <div class="ps-field">
+                    <label>싫어하는 것</label>
+                    ${tagListHtml(pet.id, 'dislikes', pet.dislikes)}
+                </div>
+                <div class="ps-field">
+                    <label>습관 · 루틴</label>
+                    ${tagListHtml(pet.id, 'habits', pet.habits)}
+                </div>
+                <div class="ps-sensitive-box">
+                    <div class="ps-sensitive-label"><i class="fa-solid fa-heart"></i> 민감정보 · 조심스럽게 다뤄짐</div>
+                    <textarea class="ps-sensitive-input ps-pet-field" data-pet-id="${pet.id}" data-field="sensitive" rows="2" placeholder="예: 건강 상태 등 (선택 입력)">${escapeHtml(pet.sensitive)}</textarea>
+                </div>
+                <div class="ps-field">
+                    <label>추억 에피소드</label>
+                    <div class="ps-episode-list" data-pet-id="${pet.id}"></div>
+                    <button class="ps-add-btn ps-episode-add" data-pet-id="${pet.id}" type="button"><i class="fa-solid fa-plus"></i> 추억 추가</button>
+                </div>
+            </div>
+        </div>
+    </div>`;
+}
+
+function petListScreenHtml(species) {
+    const settings = getSettings();
+    const activeId = getActivePetId();
+    const ids = Object.keys(settings.pets)
+        .filter((id) => settings.pets[id].species === species)
+        .sort((a, b) => (settings.pets[a].name || '').localeCompare(settings.pets[b].name || ''));
+
+    const listHtml = ids.length
+        ? `<div class="ps-list-wrap">${ids.map((id) => petCardHtml(settings.pets[id], activeId)).join('')}</div>`
+        : `<p class="ps-empty-hint">아직 등록된 ${speciesLabel(species)}가 없어요. 오른쪽 아래 + 버튼으로 추가해주세요.</p>`;
+
+    return `${listHtml}<div class="ps-fab" id="ps_add_pet_fab" data-species="${species}"><i class="fa-solid fa-plus"></i></div>`;
+}
+
+function tagsScreenHtml() {
+    return `
+        <p class="ps-subtitle">상호작용 방식</p>
+        <div id="ps_tagmgr_interaction" class="ps-pill-row"></div>
+        <input id="ps_tagadd_interaction_input" type="text" class="text_pole ps-tag-add-input" placeholder="+ 태그 입력 후 Enter" />
+
+        <p class="ps-subtitle" style="margin-top:16px">함께하는 루틴</p>
+        <div id="ps_tagmgr_routine" class="ps-pill-row"></div>
+        <input id="ps_tagadd_routine_input" type="text" class="text_pole ps-tag-add-input" placeholder="+ 태그 입력 후 Enter" />
+    `;
+}
+
+function rainbowPickScreenHtml() {
+    const settings = getSettings();
+    const ids = Object.keys(settings.pets);
+    if (!ids.length) {
+        return '<p class="ps-empty-hint">아직 등록된 반려동물이 없어요. 강아지·고양이 화면에서 먼저 추가해주세요.</p>';
+    }
+    return ids.map((id) => {
+        const pet = settings.pets[id];
+        const icon = pet.species === 'cat' ? 'fa-cat' : 'fa-dog';
+        const label = escapeHtml((pet.name || '').trim() || speciesLabel(pet.species));
+        return `
+            <div class="ps-menu-row ps-menu-row-warm ps-rainbow-pick-row" data-pet-id="${id}">
+                <div class="ps-menu-icon ps-menu-icon-warm"><i class="fa-solid ${icon}"></i></div>
+                <div class="ps-menu-text"><p class="ps-menu-title">${label}</p></div>
+                <i class="fa-solid fa-chevron-right ps-menu-chevron"></i>
+            </div>`;
+    }).join('');
+}
+
+let rainbowChatLog = [];
+
+function rainbowChatBubbleHtml(msg) {
+    const cls = msg.role === 'user' ? 'ps-rainbow-chat-user' : 'ps-rainbow-chat-pet';
+    return `<div class="ps-rainbow-chat-bubble ${cls}">${escapeHtml(msg.text)}</div>`;
+}
+
+function rainbowDiaryScreenHtml(pet) {
+    const label = escapeHtml((pet.name || '').trim() || speciesLabel(pet.species));
+    return `
+        <div class="ps-rainbow-wrap">
+            <div class="ps-rainbow-icon"><i class="fa-solid fa-rainbow"></i></div>
+            <p class="ps-rainbow-title">${label}의 오늘</p>
+
+            <div class="ps-rainbow-profile-row">
+                <label class="ps-rainbow-profile-label">일기 · 대화 생성용 프로필</label>
+                <select id="ps_rainbow_profile_select" class="ps-rainbow-select">
+                    <option value="">메인 API 그대로 사용</option>
+                </select>
+            </div>
+
+            <div id="ps_rainbow_diary_box" class="ps-rainbow-diary-box ps-rainbow-diary-empty">버튼을 눌러 오늘의 일기를 받아보세요.</div>
+
+            <button id="ps_rainbow_generate_btn" class="ps-rainbow-btn" type="button" data-pet-id="${pet.id}">
+                <i class="fa-solid fa-feather"></i> 새 일기 쓰기
+            </button>
+
+            <div class="ps-rainbow-chat-section">
+                <label class="ps-rainbow-profile-label">하고 싶은 말 남기기</label>
+                <div id="ps_rainbow_chat_log" class="ps-rainbow-chat-log">${rainbowChatLog.map(rainbowChatBubbleHtml).join('')}</div>
+                <div class="ps-rainbow-chat-input-row">
+                    <input type="text" id="ps_rainbow_chat_input" class="ps-rainbow-chat-input" placeholder="보고싶어, 잘 지내?" />
+                    <button id="ps_rainbow_chat_send" class="ps-rainbow-chat-send" type="button" data-pet-id="${pet.id}"><i class="fa-solid fa-paper-plane"></i></button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+// ---------- 펫 라이브러리 하위 렌더 ----------
+
+function renderEpisodesFor(id) {
+    const settings = getSettings();
+    const pet = settings.pets[id];
+    const $list = $(`.ps-episode-list[data-pet-id="${id}"]`);
+    if (!$list.length || !pet) return;
+    $list.empty();
+
+    (pet.episodes || []).forEach((text, idx) => {
+        const $row = $(
+            `<div class="ps-episode-row" data-pet-id="${id}" data-index="${idx}">
+                <i class="fa-solid fa-paw ps-episode-icon"></i>
+                <textarea class="ps-episode-text" rows="1"></textarea>
+                <i class="fa-solid fa-xmark ps-episode-remove" title="삭제"></i>
+            </div>`,
+        );
+        $row.find('.ps-episode-text').val(text);
+        $list.append($row);
     });
+}
 
-    // 렌더링 반영 대기
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+function renderTagManager(group) {
+    const settings = getSettings();
+    const $list = $(`#ps_tagmgr_${group}`);
+    if (!$list.length) return;
+    $list.empty();
 
-    toastr.info('이미지 저장 중...');
+    settings.tags[group].forEach((tag) => {
+        const $pill = $(
+            `<span class="petsum-pill petsum-pill-mgr" data-group="${group}" data-tag="${escapeAttr(tag)}">
+                ${escapeHtml(tag)} <i class="fa-solid fa-xmark ps-tag-remove"></i>
+            </span>`,
+        );
+        $list.append($pill);
+    });
+}
 
-    try {
-        let dataUrl;
+function addTagFromInput(group) {
+    const context = SillyTavern.getContext();
+    const settings = getSettings();
+    const $input = $(`#ps_tagadd_${group}_input`);
+    const val = ($input.val() || '').trim();
+    if (!val) return;
+    if (!settings.tags[group].includes(val)) {
+        settings.tags[group].push(val);
+        renderTagManager(group);
+        context.saveSettingsDebounced();
+    }
+    $input.val('');
+}
 
-        if (isMobile) {
-            // 모바일 — html2canvas (foreignObject 미지원 환경 대응)
-            if (!window.html2canvas) {
-                await new Promise((resolve, reject) => {
-                    const script = document.createElement('script');
-                    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
-                    script.onload = resolve; script.onerror = reject;
-                    document.head.appendChild(script);
-                });
-            }
-            const canvas = await html2canvas(el, {
-                backgroundColor: '#f0f0f5',
-                scale: 3,
-                useCORS: true,
-                allowTaint: true,
-                logging: false,
-            });
-            dataUrl = canvas.toDataURL('image/png');
-        } else {
-            // PC — dom-to-image-more (box-shadow 보존)
-            if (!window.domtoimage) {
-                await new Promise((resolve, reject) => {
-                    const script = document.createElement('script');
-                    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/dom-to-image-more/3.4.0/dom-to-image-more.min.js';
-                    script.onload = resolve; script.onerror = reject;
-                    document.head.appendChild(script);
-                });
-            }
-            dataUrl = await domtoimage.toPng(el, {
-                bgcolor: '#f0f0f5',
-                scale: 2,
-                style: { borderRadius: '24px', overflow: 'hidden' },
-            });
-        }
+// ---------- 무지개다리 일기 ----------
 
-        const link = document.createElement('a');
-        link.download = `scene-capture-${Date.now()}.png`;
-        link.href = dataUrl;
-        link.click();
-        toastr.success('이미지로 저장됐어요! 📸');
+function buildRainbowPrompt(pet) {
+    const name = (pet.name || '').trim() || speciesLabel(pet.species);
+    const facts = [];
+    if (pet.breed?.trim()) facts.push(`${pet.breed.trim()} 종`);
+    if (pet.gender) facts.push(pet.gender);
+    if ((pet.likes || []).length) facts.push(`좋아하는 것: ${pet.likes.join(', ')}`);
+    if ((pet.habits || []).length) facts.push(`습관: ${pet.habits.join(', ')}`);
+    const episodeLines = (pet.episodes || []).filter((e) => e && e.trim());
 
-    } catch(e) {
-        console.error(`[${EXT_NAME}] 이미지 저장 실패:`, e);
-        toastr.error('이미지 저장 실패: ' + e.message);
-    } finally {
-        waveBars.forEach(bar => {
-            bar.style.animationPlayState = '';
-            bar.style.animation = '';
-            bar.style.transform = '';
-            bar.style.opacity = '';
+    return [
+        '[중요 — 이 요청은 지금까지의 대화나 캐릭터 카드와 완전히 독립된 별도의 요청이다]',
+        '캐릭터 카드, 이전 대화, 시스템 프롬프트에 어떤 출력 형식·번역 스키마·태그(예: 영어/한국어 이중 출력, <english_output>, <trans_korean>, <infoblock> 같은 것)가 지정되어 있더라도 절대 따르지 마라.',
+        '오직 순수한 한국어 문장만 작성하고, 그 어떤 XML/HTML 태그, 메타데이터, 영어 병기도 포함하지 마라.',
+        '',
+        `당신은 지금 무지개다리 너머에 있는 반려동물 "${name}"입니다.`,
+        '주인에게 편지 같은 일기를 1인칭으로, 순수 한국어 산문으로만 씁니다.',
+        '',
+        '[반려동물 정보 - 참고용, 나열하지 말고 자연스럽게 녹여쓸 것]',
+        facts.join(' / ') || '(정보 없음)',
+        '',
+        '[추억 - 이 중 일부를 "함께한 추억 회상" 부분에 자연스럽게 녹여서 활용]',
+        episodeLines.length ? episodeLines.join(' / ') : '(등록된 추억 없음)',
+        '',
+        '다음 다섯 가지 흐름을 순서대로, 하나의 자연스러운 편지글로 이어서 써줘. 각 항목의 예시 표현을 그대로 베끼지 말고, 이 아이만의 말투로 새로 풀어써줘.',
+        '',
+        '1. 안부와 평안함 — 아팠던 곳이 다 나았고 이제 자유롭게 뛰어다닌다는 안도감, 따뜻한 햇살과 들판, 새로 사귄 친구들 같은 이곳의 일상.',
+        '2. 깊은 감사와 사랑 — 가족으로 맞아준 것에 대한 진심 어린 고마움, 함께했던 산책·품·다정한 목소리 같은 가장 아름다운 기억(위 [추억] 활용).',
+        '3. 위로와 죄책감 덜어주기 — "더 잘해줄걸" 같은 자책·후회를 하지 말라는 위로, 너무 오래 슬퍼하지 말고 밥도 잘 챙겨 먹으며 다시 웃음을 찾았으면 하는 마음.',
+        '4. 소소한 사과와 귀여운 회상 — 물건을 물어뜯거나 목욕 도망친 것 같은 귀여운 말썽에 대한 장난스러운 사과, 끝까지 곁을 지키지 못하고 먼저 떠난 것에 대한 미안함.',
+        '5. 영원한 연결과 재회의 약속 — 보이지 않아도 바람처럼, 가끔 꿈처럼 늘 곁에서 지켜보겠다는 다짐, 주인이 아주 먼 훗날 이곳에 올 때 가장 먼저 마중 나가 꼬리를 흔들며 반기겠다는 약속.',
+        '',
+        '전체 톤: 슬픔보다는 따뜻함과 다정함이 앞서야 한다. 눈물을 강요하거나 무겁게 늘어지지 말고, 위로받는 느낌으로 끝나야 한다.',
+        '길이: 14~20문장, 네다섯 문단으로 자연스럽게 이어지는 편지글.',
+        '사람처럼 유식하게 말고, 그 아이만의 순수하고 사랑스러운 말투(짧은 문장, 느낌표, 의성어)로 생생하고 구체적인 장면 묘사를 섞어서 써줘.',
+        '출력은 오직 일기 본문 텍스트만. 제목, 번호, 소제목, 태그, 설명은 전부 빼고 하나의 이어지는 글로.',
+    ].join('\n');
+}
+
+// 캐릭터 카드의 번역 스키마(<english_output>, <trans_korean>, <infoblock> 등)가
+// 그래도 섞여 나오는 경우를 대비한 후처리 — 한국어 본문만 최대한 뽑아낸다.
+function cleanDiaryText(raw) {
+    let text = (raw || '').trim();
+    if (!text) return text;
+
+    const koreanBlock = text.match(/<trans_korean>([\s\S]*?)<\/trans_korean>/i);
+    if (koreanBlock) {
+        text = koreanBlock[1];
+    } else {
+        text = text.replace(/<english_output>[\s\S]*?<\/english_output>/gi, (block) => {
+            const koreanParts = [...block.matchAll(/\(([^()]*[가-힣][^()]*)\)/g)].map((m) => m[1]);
+            return koreanParts.join(' ');
         });
     }
+
+    text = text.replace(/<infoblock>[\s\S]*?<\/infoblock>/gi, '');
+    text = text.replace(/<\/?[a-zA-Z_][^>]*>/g, '');
+    text = text.replace(/^(Date|Time|Weather|Vibe|Location|Pose|[A-Za-z]+\s?Outfit)::.*$/gim, '');
+    text = text.replace(/^"|"$/g, '');
+
+    return text.trim().replace(/\n{3,}/g, '\n\n');
 }
 
-function openGallery() {
+async function populateProfileSelect() {
+    const context = SillyTavern.getContext();
+    const $select = $('#ps_rainbow_profile_select');
+    if (!$select.length) return;
+
+    const settings = getSettings();
     try {
-        const existing = document.getElementById('sc-gallery-popup');
-        if (existing) { existing.remove(); return; }
-        const popup = document.createElement('div');
-        popup.id = 'sc-gallery-popup';
-        popup.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;height:100dvh;background:rgba(0,0,0,0.4);z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:32px;';
-        popup.innerHTML = `<div id="sc-gallery-inner">${renderGalleryMain()}</div>`;
-        document.body.appendChild(popup);
-        popup.addEventListener('click', e => { if (e.target === popup) popup.remove(); });
-        popup.addEventListener('touchstart', e => { if (e.target === popup) popup.remove(); }, { passive: true });
-    } catch(e) {
-        console.error('[SC] openGallery 오류:', e);
-        toastr.error('갤러리 오류: ' + e.message);
+        const result = await context.executeSlashCommandsWithOptions('/profile-list');
+        const names = JSON.parse(result?.pipe || '[]');
+        names.forEach((name) => {
+            $select.append($('<option></option>').val(name).text(name));
+        });
+    } catch (error) {
+        console.warn('[PetSummoner] 연결 프로필 목록을 불러오지 못했습니다:', error);
+    }
+    $select.val(settings.rainbowBridgeProfile || '');
+}
+
+async function generateRainbowDiary(petId) {
+    const context = SillyTavern.getContext();
+    const settings = getSettings();
+    const pet = settings.pets[petId];
+    if (!pet) return;
+
+    const $box = $('#ps_rainbow_diary_box');
+    const $btn = $('#ps_rainbow_generate_btn');
+    $box.removeClass('ps-rainbow-diary-empty').text('일기를 쓰는 중...');
+    $btn.prop('disabled', true);
+
+    const profileName = ($('#ps_rainbow_profile_select').val() || '').trim();
+    let originalProfile = '';
+    let switched = false;
+
+    try {
+        if (profileName) {
+            try {
+                const cur = await context.executeSlashCommandsWithOptions('/profile');
+                originalProfile = (cur?.pipe || '').trim();
+            } catch (error) {
+                console.warn('[PetSummoner] 현재 프로필 확인 실패:', error);
+            }
+            if (originalProfile && originalProfile !== profileName) {
+                await context.executeSlashCommandsWithOptions(`/profile ${profileName}`);
+                switched = true;
+            }
+        }
+
+        const quietPrompt = buildRainbowPrompt(pet);
+        const diaryText = await context.generateQuietPrompt({ quietPrompt });
+        const cleaned = cleanDiaryText(diaryText);
+        $box.text(cleaned || '일기를 받아오지 못했어요. 다시 시도해주세요.');
+    } catch (error) {
+        console.error('[PetSummoner] 무지개다리 일기 생성 실패:', error);
+        $box.text('일기를 쓰는 데 실패했어요. 잠시 후 다시 시도해주세요.');
+    } finally {
+        if (switched && originalProfile) {
+            try {
+                await context.executeSlashCommandsWithOptions(`/profile ${originalProfile}`);
+            } catch (error) {
+                console.warn('[PetSummoner] 원래 프로필로 복귀하지 못했습니다:', error);
+            }
+        }
+        $btn.prop('disabled', false);
     }
 }
 
-function renderGalleryMain() {
-    const cards = getCards();
-    const counts = {};
-    Object.keys(TAGS).forEach(k => counts[k] = 0);
-    cards.forEach(c => { if (counts[c.tag] !== undefined) counts[c.tag]++; });
-    return `
-    <div style="padding:20px 20px 0;display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:20px;">
-      <div>
-        <div style="font-size:23px;font-weight:700;color:#2a2a3a;">📸 명장면 갤러리</div>
-        <div style="font-size:13px;color:#9898a8;margin-top:2px;">${getCurrentCharName().split('_')[0]}</div>
-        <div style="font-size:12px;color:#9898a8;margin-top:1px;">저장된 장면 · 총 ${cards.length}개 · 핀 ${cards.filter(c=>c.pinned).length}/${PIN_LIMIT}</div>
-      </div>
-      <button onclick="document.getElementById('sc-gallery-popup').remove()" style="width:30px;height:30px;border-radius:50%;border:none;background:#f0f0f5;cursor:pointer;font-size:13px;color:#9898a8;box-shadow:${NEO_XS};">✕</button>
-    </div>
-    <div style="padding:0 16px;">
-      <div style="font-size:12px;font-weight:700;color:#9898a8;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:8px;padding-left:2px;">전체</div>
-      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:20px;">
-        <div onclick="renderFolderView('all')" style="border-radius:16px;background:#f0f0f5;padding:13px 16px;display:flex;align-items:center;gap:14px;cursor:pointer;box-shadow:${NEO_MD};">
-          <div style="width:46px;height:46px;border-radius:13px;background:#eef0ff;display:flex;align-items:center;justify-content:center;font-size:22px;box-shadow:${NEO_SM};">🗂️</div>
-          <div style="flex:1;"><div style="font-size:16px;font-weight:600;color:#2a2a3a;">전체 보기</div><div style="font-size:13px;color:#9898a8;margin-top:2px;">${cards.length}개의 장면</div></div>
-          <div style="font-size:17px;color:#c0c0d0;">›</div>
-        </div>
-        <div onclick="renderMemoryItemsView()" style="border-radius:16px;background:#f0f0f5;padding:13px 16px;display:flex;align-items:center;gap:14px;cursor:pointer;box-shadow:${NEO_MD};">
-          <div style="width:46px;height:46px;border-radius:13px;background:#fff8ee;display:flex;align-items:center;justify-content:center;font-size:22px;box-shadow:${NEO_SM};">🎁</div>
-          <div style="flex:1;"><div style="font-size:16px;font-weight:600;color:#2a2a3a;">추억 아이템</div><div style="font-size:13px;color:#9898a8;margin-top:2px;">소중한 물건들의 기록</div></div>
-          <div style="font-size:17px;color:#c0c0d0;">›</div>
-        </div>
-      </div>
-      <div style="font-size:12px;font-weight:700;color:#9898a8;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:8px;padding-left:2px;">카테고리</div>
-      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding-bottom:20px;">
-        ${Object.entries(TAGS).map(([key, t]) => `
-          <div onclick="renderFolderView('${key}')" style="border-radius:18px;background:#f0f0f5;padding:14px 8px 12px;display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;text-align:center;box-shadow:${NEO_MD};">
-            <div style="width:46px;height:46px;border-radius:13px;background:${t.bg};display:flex;align-items:center;justify-content:center;font-size:22px;box-shadow:${NEO_SM};">${t.label.split(' ')[0]}</div>
-            <div style="font-size:12px;font-weight:600;color:#2a2a3a;">${t.label.split(' ').slice(1).join(' ')}</div>
-            <div style="font-size:11px;color:#9898a8;">${counts[key]}개</div>
-          </div>`).join('')}
-      </div>
-    </div>`;
+function scrollRainbowChatToBottom() {
+    const el = document.getElementById('ps_rainbow_chat_log');
+    if (el) el.scrollTop = el.scrollHeight;
 }
 
-function renderFolderView(tag) {
-    const inner = document.getElementById('sc-gallery-inner');
-    const cards = getCards();
-    const items = tag === 'all' ? cards : cards.filter(c => c.tag === tag);
-    const tagInfo = TAGS[tag] || { label: '🗂️ 전체 보기' };
-    const folderTitle = tag === 'all' ? '🗂️ 전체 보기' : tagInfo.label;
-    inner.innerHTML = `
-    <div style="padding:20px 20px 0;">
-      <div onclick="reopenGalleryMain()" style="font-size:15px;color:#6c5ce7;font-weight:500;cursor:pointer;margin-bottom:4px;">‹ 뒤로</div>
-      <div style="font-size:21px;font-weight:700;color:#2a2a3a;">${esc(folderTitle)}</div>
-      <div style="font-size:13px;color:#9898a8;margin-top:2px;margin-bottom:16px;">${items.length}개의 장면</div>
-    </div>
-    <div style="padding:0 16px 20px;">
-      ${items.length === 0 ? `<div style="text-align:center;padding:50px 20px;"><div style="font-size:40px;margin-bottom:10px;">🥺</div><div style="font-size:15px;color:#9898a8;">저장된 장면이 없어요</div></div>` :
-        `<div style="display:flex;flex-direction:column;gap:10px;">${items.map(card => renderAccordionItem(card)).join('')}</div>`}
-    </div>`;
+function buildRainbowChatPrompt(pet, userMessage) {
+    const name = (pet.name || '').trim() || speciesLabel(pet.species);
+    const facts = [];
+    if ((pet.likes || []).length) facts.push(`좋아하는 것: ${pet.likes.join(', ')}`);
+    if ((pet.habits || []).length) facts.push(`습관: ${pet.habits.join(', ')}`);
+
+    return [
+        '[중요 — 캐릭터 카드나 이전 대화의 출력 형식·번역 스키마·태그를 절대 따르지 말고, 순수 한국어 문장만 출력하라]',
+        `당신은 무지개다리 너머의 반려동물 "${name}"입니다.`,
+        facts.length ? `[참고용, 그대로 나열하지 말 것] ${facts.join(' / ')}` : '',
+        `주인이 방금 이렇게 말했습니다: "${userMessage}"`,
+        '이 말에 자연스럽게, 그 아이다운 말투로 아주 짧게(1~2문장) 대답하라.',
+        '밝고 다정하고 장난스럽게. 사람처럼 유식하게 말하지 말고, 순수하고 사랑스러운 반려동물 말투로.',
+        '슬프거나 무겁게 답하지 말 것. 출력은 오직 대답 문장만, 따옴표나 태그 없이.',
+    ].filter(Boolean).join('\n');
 }
 
-function renderAccordionItem(card) {
-    const tag = TAGS[card.tag] || { label: '', color: '#888', bg: '#f5f5f7' };
-    const isPinned = !!card.pinned;
-    return `
-    <div style="border-radius:20px;background:#f0f0f5;overflow:visible;box-shadow:${NEO_MD};" id="sc-card-${card.id}">
-      <div style="padding:13px 16px;display:flex;align-items:center;gap:12px;">
-        <div onclick="toggleAccordion(${card.id})" style="width:44px;height:44px;border-radius:50%;flex-shrink:0;background:#f0f0f5;box-shadow:${NEO_SM};display:flex;align-items:center;justify-content:center;font-size:20px;cursor:pointer;">${esc(card.icon||'✨')}</div>
-        <div onclick="toggleAccordion(${card.id})" style="flex:1;min-width:0;cursor:pointer;">
-          <div style="display:flex;align-items:center;gap:5px;">
-            <div style="font-size:15px;font-weight:600;color:#2a2a3a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(card.title)}</div>
-            <span id="sc-pin-badge-${card.id}" style="font-size:10px;padding:1px 5px;border-radius:99px;background:#6c5ce7;color:#fff;font-weight:700;flex-shrink:0;display:${isPinned ? 'inline' : 'none'};">📌</span>
-          </div>
-          <div style="font-size:12px;color:#9898a8;margin-top:2px;">${esc(card.date)}${card.location ? ' · ' + esc(card.location) : ''} · <span style="color:${esc(tag.color)};font-weight:500;">${esc(tag.label)}</span></div>
-        </div>
-        <button id="sc-pin-${card.id}" onclick="togglePin(${card.id})" title="${isPinned ? '핀 해제' : '핀 고정'}" style="width:30px;height:30px;border-radius:50%;border:none;background:#f0f0f5;cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;flex-shrink:0;box-shadow:${isPinned ? NEO_IN : NEO_XS};">${isPinned ? '📌' : '📍'}</button>
-        <div onclick="toggleAccordion(${card.id})" class="sc-arr-${card.id}" style="font-size:17px;color:#c0c0d0;transition:transform 0.2s;flex-shrink:0;cursor:pointer;">›</div>
-      </div>
-      <div id="sc-body-${card.id}" style="display:none;border-top:0.5px solid rgba(0,0,0,0.06);">
-        <div id="sc-card-body-${card.id}">${renderCardHTML(card, tag, card.charName || '', card.userName || '')}</div>
-        <div style="padding:12px 16px 16px;display:flex;gap:8px;">
-          <button onclick="saveCardAsImage('sc-card-body-${card.id}')" style="flex:1;padding:11px;border-radius:13px;border:none;background:#f0f0f5;font-size:13px;color:#2a2a3a;font-weight:600;cursor:pointer;box-shadow:${NEO_SM};">이미지</button>
-          <button onclick="deleteCard(${card.id})" style="flex:1;padding:11px;border-radius:13px;border:none;background:#f0f0f5;font-size:13px;color:#2a2a3a;font-weight:600;cursor:pointer;box-shadow:${NEO_SM};">삭제</button>
-        </div>
-      </div>
-    </div>`;
-}
+async function sendRainbowChat(petId) {
+    const context = SillyTavern.getContext();
+    const settings = getSettings();
+    const pet = settings.pets[petId];
+    const $input = $('#ps_rainbow_chat_input');
+    const text = ($input.val() || '').trim();
+    if (!text || !pet) return;
 
-function toggleAccordion(id) {
-    const body = document.getElementById(`sc-body-${id}`);
-    const arr = document.querySelector(`.sc-arr-${id}`);
-    if (!body) return;
-    const isOpen = body.style.display !== 'none';
-    document.querySelectorAll('[id^="sc-body-"]').forEach(b => b.style.display = 'none');
-    document.querySelectorAll('[class*="sc-arr-"]').forEach(a => a.style.transform = '');
-    if (!isOpen) { body.style.display = 'block'; if (arr) arr.style.transform = 'rotate(90deg)'; }
-}
+    rainbowChatLog.push({ role: 'user', text });
+    $('#ps_rainbow_chat_log').append(rainbowChatBubbleHtml({ role: 'user', text }));
+    $input.val('').prop('disabled', true);
+    $('#ps_rainbow_chat_send').prop('disabled', true);
 
-function deleteCard(id) {
-    const cards = getCards().filter(c => c.id !== id);
-    saveCards(cards);
-    injectMemoryPrompt();
-    document.getElementById(`sc-card-${id}`)?.remove();
-    toastr.success('삭제됐어요!');
-}
+    const $typing = $('<div class="ps-rainbow-chat-bubble ps-rainbow-chat-pet ps-rainbow-chat-typing">...</div>');
+    $('#ps_rainbow_chat_log').append($typing);
+    scrollRainbowChatToBottom();
 
-function reopenGalleryMain() {
-    const inner = document.getElementById('sc-gallery-inner');
-    if (inner) inner.innerHTML = renderGalleryMain();
-}
+    const profileName = ($('#ps_rainbow_profile_select').val() || '').trim();
+    let originalProfile = '';
+    let switched = false;
 
-function renderMemoryItemsView(mode, fileText, fileName) {
-    const inner = document.getElementById('sc-gallery-inner');
-    if (!inner) return;
-    const memItems = getMemoryItems();
-    const pinned   = memItems.filter(i => i.pinned);
-    const unpinned = memItems.filter(i => !i.pinned);
-    const charName = getCurrentCharName().split('_')[0];
+    try {
+        if (profileName) {
+            try {
+                const cur = await context.executeSlashCommandsWithOptions('/profile');
+                originalProfile = (cur?.pipe || '').trim();
+            } catch (error) {
+                console.warn('[PetSummoner] 현재 프로필 확인 실패:', error);
+            }
+            if (originalProfile && originalProfile !== profileName) {
+                await context.executeSlashCommandsWithOptions(`/profile ${profileName}`);
+                switched = true;
+            }
+        }
 
-    // 공통 CSS (블루그레이)
-    const S = {
-        bg:     '#dce3ec',
-        card:   '#ffffff',
-        panel:  '#e8eef5',
-        title:  '#1a2232',
-        sub:    '#8e9aaa',
-        label:  '#8e9aaa',
-        value:  '#1a2232',
-        text:   '#3a4a5e',
-        btn:    '#f0f4f8',
-        btnPin: '#1a2232',
-        btnPinTxt: '#e8eef5',
-        shadow: '0 1px 3px rgba(30,50,80,0.07)',
-        shadowOpen: '0 3px 10px rgba(30,50,80,0.1)',
-    };
-
-    function itemRowHTML(item) {
-        return `
-        <div id="mi-row-${item.id}" style="background:${S.card};border-radius:16px;overflow:hidden;cursor:pointer;box-shadow:${S.shadow};margin-bottom:6px;">
-          <div onclick="toggleMemoryItem(${item.id})" style="display:flex;align-items:center;gap:13px;padding:13px 15px;">
-            <div style="width:42px;height:42px;border-radius:12px;background:#f2f2f7;display:flex;align-items:center;justify-content:center;font-size:21px;flex-shrink:0;">${esc(item.emoji||'🎁')}</div>
-            <div style="flex:1;min-width:0;">
-              <div style="font-size:15px;font-weight:600;color:${S.title};margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(item.name)}</div>
-              <div style="font-size:12px;color:${S.sub};">${esc(item.giver||'')}</div>
-            </div>
-            <div style="display:flex;align-items:center;gap:7px;flex-shrink:0;">
-              ${item.pinned ? `<div style="width:7px;height:7px;border-radius:50%;background:#b0bcd0;"></div>` : ''}
-              <div id="mi-arr-${item.id}" style="font-size:15px;color:#b0bcd0;transition:transform 0.2s;">›</div>
-            </div>
-          </div>
-          <div id="mi-panel-${item.id}" style="display:none;background:${S.panel};border-top:0.5px solid rgba(30,50,80,0.07);padding:13px 15px 15px;">
-            <div style="margin-bottom:12px;">
-              <div style="font-size:10px;color:${S.label};font-weight:700;letter-spacing:0.08em;text-transform:uppercase;margin-bottom:5px;">📅 날짜 · 📍 장소</div>
-              <div style="font-size:13px;font-weight:600;color:${S.value};line-height:1.5;">${esc(item.date||'')}</div>
-            </div>
-            <div style="margin-bottom:13px;">
-              <div style="font-size:10px;color:${S.label};font-weight:700;letter-spacing:0.08em;text-transform:uppercase;margin-bottom:5px;">💬 의미</div>
-              <div style="font-size:13px;color:${S.text};line-height:1.8;">${esc(item.meaning||'')}</div>
-            </div>
-            <div style="display:flex;gap:7px;">
-              <button onclick="deleteMemoryItem(${item.id})" style="flex:1;padding:11px;border-radius:12px;border:none;background:${S.btn};font-size:12px;font-weight:600;color:#3a4a5e;cursor:pointer;font-family:inherit;box-shadow:0 1px 3px rgba(30,50,80,0.1);">삭제</button>
-              <button onclick="toggleMemoryItemPin(${item.id})" style="flex:1.3;padding:11px;border-radius:12px;border:none;background:${S.btnPin};color:${S.btnPinTxt};font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;box-shadow:0 2px 8px rgba(26,34,50,0.2);">${item.pinned ? '📌 핀 해제' : '📌 핀 고정'}</button>
-            </div>
-          </div>
-        </div>`;
+        const quietPrompt = buildRainbowChatPrompt(pet, text);
+        const reply = await context.generateQuietPrompt({ quietPrompt });
+        const cleaned = cleanDiaryText(reply) || '...';
+        rainbowChatLog.push({ role: 'pet', text: cleaned });
+        $typing.removeClass('ps-rainbow-chat-typing').text(cleaned);
+    } catch (error) {
+        console.error('[PetSummoner] 무지개다리 대화 실패:', error);
+        const fallback = '...잘 안 들렸나봐. 다시 말해줄래?';
+        rainbowChatLog.push({ role: 'pet', text: fallback });
+        $typing.removeClass('ps-rainbow-chat-typing').text(fallback);
+    } finally {
+        if (switched && originalProfile) {
+            try {
+                await context.executeSlashCommandsWithOptions(`/profile ${originalProfile}`);
+            } catch (error) {
+                console.warn('[PetSummoner] 원래 프로필로 복귀하지 못했습니다:', error);
+            }
+        }
+        $input.prop('disabled', false);
+        $('#ps_rainbow_chat_send').prop('disabled', false);
+        scrollRainbowChatToBottom();
     }
+}
 
-    const importBtn = `
-    <div onclick="importMemoryItemsFromFile()" style="margin:0 0 14px;background:${S.card};border-radius:16px;padding:14px 16px;display:flex;align-items:center;gap:13px;cursor:pointer;box-shadow:${S.shadow};border:1.5px dashed rgba(30,50,80,0.15);">
-      <div style="width:42px;height:42px;border-radius:12px;background:#f0f4f8;display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0;">📂</div>
-      <div style="flex:1;">
-        <div style="font-size:14px;font-weight:600;color:${S.title};">파일 불러오기</div>
-        <div style="font-size:12px;color:${S.sub};margin-top:2px;">txt / json 파일로 아이템 일괄 추가</div>
-      </div>
-      <div style="font-size:15px;color:#b0bcd0;">›</div>
-    </div>`;
+// ---------- 패널 이벤트 바인딩 ----------
 
-    // 로딩 중
-    if (mode === 'loading') {
-        inner.innerHTML = `
-        <div style="background:${S.bg};min-height:500px;">
-          <div style="padding:24px 20px 16px;">
-            <div onclick="reopenGalleryMain()" style="font-size:13px;color:${S.sub};margin-bottom:14px;cursor:pointer;">‹ 뒤로</div>
-            <div style="font-size:26px;font-weight:700;color:${S.title};letter-spacing:-0.5px;margin-bottom:3px;">추억 아이템</div>
-            <div style="font-size:13px;color:${S.sub};">${charName} · 분석 중...</div>
-          </div>
-          <div style="padding:0 16px;">
-            <div style="background:${S.card};border-radius:16px;padding:14px 16px;margin-bottom:12px;box-shadow:${S.shadow};">
-              <div style="font-size:13px;font-weight:600;color:${S.title};margin-bottom:4px;">🎁 AI가 아이템을 분석하고 있어요</div>
-              <div style="font-size:12px;color:${S.sub};margin-bottom:10px;">${esc(fileName||'')} 처리 중...</div>
-              <div style="background:#f0f4f8;border-radius:99px;height:6px;overflow:hidden;">
-                <div id="mi-progress" style="height:100%;width:0%;background:#1a2232;border-radius:99px;transition:width 0.5s ease;"></div>
-              </div>
-            </div>
-            ${[1,2,3].map(() => `
-            <div style="background:${S.card};border-radius:16px;padding:13px 15px;display:flex;align-items:center;gap:12px;margin-bottom:6px;box-shadow:${S.shadow};">
-              <div style="width:42px;height:42px;border-radius:12px;background:#e8eef5;flex-shrink:0;"></div>
-              <div style="flex:1;display:flex;flex-direction:column;gap:7px;">
-                <div style="height:14px;width:65%;border-radius:6px;background:#e8eef5;"></div>
-                <div style="height:11px;width:40%;border-radius:6px;background:#e8eef5;"></div>
-              </div>
-            </div>`).join('')}
-          </div>
-        </div>`;
-        // 프로그레스 애니메이션 후 실제 파싱
-        let p = 0;
-        const iv = setInterval(() => {
-            p = Math.min(p + 15, 90);
-            const bar = document.getElementById('mi-progress');
-            if (bar) bar.style.width = p + '%';
-            if (p >= 90) clearInterval(iv);
-        }, 300);
-        setTimeout(() => {
-            const bar = document.getElementById('mi-progress');
-            if (bar) bar.style.width = '100%';
-            processMemoryItemsFile(fileText, fileName);
-        }, 2200);
+function bindPanelEvents() {
+    unbindPanelEvents(); // 혹시 이전에 남아있는 바인딩이 있다면 먼저 정리 (중복 바인딩 방지)
+
+    const context = SillyTavern.getContext();
+    const settings = getSettings();
+    const ns = '.petsumPanel';
+
+    // 홈 내비게이션
+    bindTap('.ps-menu-row[data-nav]', function () {
+        pushScreen($(this).data('nav'));
+    }, ns);
+    bindTap('#ps_main_back', function () {
+        popScreen();
+    }, ns);
+    bindTap('.ps-rainbow-pick-row', function () {
+        setRainbowSelectedPetId($(this).data('pet-id'));
+        rainbowChatLog = [];
+        pushScreen('rainbow-diary');
+    }, ns);
+
+    // 펫 추가 (플로팅 + 버튼)
+    bindTap('#ps_add_pet_fab', function () {
+        const species = $(this).data('species');
+        const name = window.prompt(`${speciesLabel(species)} 이름을 입력해주세요`, '');
+        if (name === null) return;
+        const id = generatePetId();
+        settings.pets[id] = { id, species, ...structuredClone(EMPTY_PET_FIELDS), name: name.trim() };
+        context.saveSettingsDebounced();
+        renderScreen(currentTopScreen());
+    }, ns);
+
+    // 일반 필드 (이름/나이/품종/성별/크기/에너지/민감정보)
+    $(document).on(`input${ns} change${ns}`, '.ps-pet-field', function () {
+        const id = $(this).data('pet-id');
+        const field = $(this).data('field');
+        if (!settings.pets[id]) return;
+        settings.pets[id][field] = $(this).val();
+        if (field === 'name') {
+            const label = ($(this).val() || '').trim() || speciesLabel(settings.pets[id].species);
+            $(this).closest('.ps-card').find('.ps-head-title').text(label);
+        }
+        context.saveSettingsDebounced();
+        if (id === getActivePetId()) updateButtonUI();
+    });
+
+    // 태그형 필드 (좋아하는것/싫어하는것/습관·루틴) - 화면 전체를 다시 그리지 않고
+    // 해당 pill-row만 갱신한다 (아코디언이 접히거나 스크롤이 튀는 것을 방지).
+    $(document).on(`keydown${ns}`, '.ps-pet-tag-input', function (e) {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        const id = $(this).data('pet-id');
+        const field = $(this).data('field');
+        const val = ($(this).val() || '').trim();
+        if (!val || !settings.pets[id]) return;
+        settings.pets[id][field] = settings.pets[id][field] || [];
+        settings.pets[id][field].push(val);
+        context.saveSettingsDebounced();
+        refreshPetTagPills(id, field);
+        $(this).val('');
+    });
+    bindTap('.ps-pet-tag-remove', function () {
+        const $pill = $(this).closest('.ps-pet-tag-pill');
+        const id = $pill.data('pet-id');
+        const field = $pill.data('field');
+        const tag = $pill.data('tag');
+        if (!settings.pets[id]) return;
+        settings.pets[id][field] = (settings.pets[id][field] || []).filter((t) => t !== tag);
+        context.saveSettingsDebounced();
+        refreshPetTagPills(id, field);
+    }, ns);
+
+    // 활성 펫 지정 / 삭제
+    $(document).on(`change${ns}`, '.ps-pet-activate', function () {
+        const id = $(this).data('pet-id');
+        setActivePetId(id);
+        updateExtensionPrompt();
+        updateButtonUI();
+    });
+    bindTap('.ps-pet-delete', function (e) {
+        e.stopPropagation();
+        const id = $(this).data('pet-id');
+        const pet = settings.pets[id];
+        const label = pet ? ((pet.name || '').trim() || speciesLabel(pet.species)) : '이 반려동물';
+        const confirmed = window.confirm(`"${label}"을(를) 라이브러리에서 삭제할까요? 이 펫을 활성화해둔 모든 캐릭터에서도 해제됩니다.`);
+        if (!confirmed) return;
+
+        delete settings.pets[id];
+        for (const key of Object.keys(settings.activePetByCharacter)) {
+            if (settings.activePetByCharacter[key] === id) {
+                delete settings.activePetByCharacter[key];
+            }
+        }
+        updateExtensionPrompt();
+        updateButtonUI();
+        context.saveSettingsDebounced();
+        renderScreen(currentTopScreen());
+    }, ns);
+    $(document).on(`click${ns} touchend${ns}`, '.ps-active-radio, .ps-pet-delete', function (e) {
+        e.stopPropagation();
+    });
+
+    // 추억 에피소드
+    bindTap('.ps-episode-add', function () {
+        const id = $(this).data('pet-id');
+        settings.pets[id].episodes = settings.pets[id].episodes || [];
+        settings.pets[id].episodes.push('');
+        renderEpisodesFor(id);
+        context.saveSettingsDebounced();
+    }, ns);
+    $(document).on(`input${ns}`, '.ps-episode-text', function () {
+        const $row = $(this).closest('.ps-episode-row');
+        const id = $row.data('pet-id');
+        const idx = $row.data('index');
+        settings.pets[id].episodes[idx] = $(this).val();
+        context.saveSettingsDebounced();
+    });
+    bindTap('.ps-episode-remove', function () {
+        const $row = $(this).closest('.ps-episode-row');
+        const id = $row.data('pet-id');
+        const idx = $row.data('index');
+        settings.pets[id].episodes.splice(idx, 1);
+        renderEpisodesFor(id);
+        context.saveSettingsDebounced();
+    }, ns);
+
+    // 태그 관리 (마법봉 홈 > 태그)
+    for (const group of ['interaction', 'routine']) {
+        $(document).on(`keydown${ns}`, `#ps_tagadd_${group}_input`, function (e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                addTagFromInput(group);
+            }
+        });
+        $(document).on(`blur${ns}`, `#ps_tagadd_${group}_input`, function () {
+            addTagFromInput(group);
+        });
+    }
+    bindTap('.ps-tag-remove', function (e) {
+        e.stopPropagation();
+        const $pill = $(this).closest('.petsum-pill-mgr');
+        const group = $pill.data('group');
+        const tag = $pill.data('tag');
+        settings.tags[group] = settings.tags[group].filter((t) => t !== tag);
+        renderTagManager(group);
+        context.saveSettingsDebounced();
+    }, ns);
+
+    // 무지개다리
+    $(document).on(`change${ns}`, '#ps_rainbow_profile_select', function () {
+        settings.rainbowBridgeProfile = $(this).val();
+        context.saveSettingsDebounced();
+    });
+    bindTap('#ps_rainbow_generate_btn', function () {
+        generateRainbowDiary($(this).data('pet-id'));
+    }, ns);
+    bindTap('#ps_rainbow_chat_send', function () {
+        sendRainbowChat($(this).data('pet-id'));
+    }, ns);
+    $(document).on(`keydown${ns}`, '#ps_rainbow_chat_input', function (e) {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            sendRainbowChat(getRainbowSelectedPetId());
+        }
+    });
+
+    // 1회성 토글 / 초기화
+    $(document).on(`change${ns}`, '#ps_oneshot', function () {
+        settings.oneShot = $(this).is(':checked');
+        context.saveSettingsDebounced();
+    });
+    bindTap('#ps_reset_all', function () {
+        const confirmed = window.confirm('모든 반려동물 정보와 태그가 초기화됩니다. 계속할까요?');
+        if (!confirmed) return;
+
+        context.extensionSettings[MODULE_NAME] = structuredClone(defaultSettings);
+        context.saveSettingsDebounced();
+        updateExtensionPrompt();
+        updateButtonUI();
+        renderScreen('home');
+        toastr.info('초기화되었습니다.', '천사에게');
+    }, ns);
+}
+
+function unbindPanelEvents() {
+    $(document).off('.petsumPanel');
+}
+
+// ---------- 1회성 초기화 ----------
+
+function resetOneShotIfNeeded() {
+    const context = SillyTavern.getContext();
+    const settings = getSettings();
+    if (!settings.oneShot) return;
+
+    const hasTags = settings.selectedTags && settings.selectedTags.length > 0;
+    const hasNote = (settings.customNote || '').trim().length > 0;
+    if (!hasTags && !hasNote) return;
+
+    settings.selectedTags = [];
+    settings.customNote = '';
+    updateExtensionPrompt();
+    updateButtonUI();
+    context.saveSettingsDebounced();
+}
+
+// ---------- 슬래시 명령어 (빠른 응답에서 사용) ----------
+
+SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+    name: 'petsummon',
+    callback: () => {
+        openTagPopup();
+        return '';
+    },
+    helpString: '입력창 옆 소환 버튼을 누른 것과 동일하게, 지금 캐릭터에 활성화된 반려동물의 태그 선택 팝업을 엽니다. 빠른 응답(Quick Reply)에서 <code>/petsummon</code>으로 호출할 수 있습니다.',
+}));
+
+// ---------- 초기화 ----------
+
+function safeInjectAll() {
+    try {
+        injectButtons();
+    } catch (error) {
+        console.error('[PetSummoner] injectButtons 실패:', error);
+    }
+    try {
+        injectMenuItem();
+    } catch (error) {
+        console.error('[PetSummoner] injectMenuItem 실패:', error);
+    }
+}
+
+function boot(attemptsLeft = 20) {
+    let context;
+    try {
+        context = SillyTavern.getContext();
+        if (!context || !context.eventSource || !context.event_types) {
+            throw new Error('context가 아직 준비되지 않음');
+        }
+    } catch (error) {
+        if (attemptsLeft > 0) {
+            setTimeout(() => boot(attemptsLeft - 1), 500);
+        } else {
+            console.error('[PetSummoner] SillyTavern 컨텍스트를 끝내 가져오지 못했습니다:', error);
+        }
         return;
     }
 
-    // 일반 뷰
-    inner.innerHTML = `
-    <div style="background:${S.bg};min-height:500px;">
-      <div style="padding:24px 20px 16px;">
-        <div onclick="reopenGalleryMain()" style="font-size:13px;color:${S.sub};margin-bottom:14px;cursor:pointer;">‹ 뒤로</div>
-        <div style="font-size:26px;font-weight:700;color:${S.title};letter-spacing:-0.5px;margin-bottom:3px;">추억 아이템</div>
-        <div style="font-size:13px;color:${S.sub};">${charName} · 총 ${memItems.length}개${pinned.length ? ' · 핀 ' + pinned.length + '개' : ''}</div>
-      </div>
-      <div style="padding:0 16px 24px;">
-        ${importBtn}
-        ${pinned.length > 0 ? `
-          <div style="font-size:12px;font-weight:600;color:${S.sub};padding-left:4px;margin-bottom:8px;">📌 핀 고정</div>
-          ${pinned.map(itemRowHTML).join('')}
-          <div style="height:14px;"></div>
-        ` : ''}
-        <div style="font-size:12px;font-weight:600;color:${S.sub};padding-left:4px;margin-bottom:8px;">목록</div>
-        ${memItems.length === 0 ? `
-          <div style="text-align:center;padding:50px 20px;">
-            <div style="font-size:40px;margin-bottom:12px;opacity:0.35;">🎁</div>
-            <div style="font-size:14px;color:${S.sub};line-height:1.7;">아직 저장된 아이템이 없어요<br>파일을 불러오거나<br>카드 만들기에서 추출해보세요</div>
-          </div>
-        ` : unpinned.map(itemRowHTML).join('')}
-      </div>
-    </div>`;
-}
+    // 이벤트 리스너를 먼저 등록한다 — 아래 초기 삽입이 어떤 이유로든 실패하더라도,
+    // APP_READY/CHAT_CHANGED 시점에 다시 시도될 수 있도록 하기 위함이다.
+    context.eventSource.on(context.event_types.APP_READY, () => {
+        safeInjectAll();
+        try { updateExtensionPrompt(); } catch (error) { console.error('[PetSummoner] updateExtensionPrompt 실패:', error); }
+        try { updateButtonUI(); } catch (error) { console.error('[PetSummoner] updateButtonUI 실패:', error); }
+    });
 
-function toggleMemoryItem(id) {
-    const panel = document.getElementById('mi-panel-' + id);
-    const arr   = document.getElementById('mi-arr-' + id);
-    if (!panel) return;
-    const isOpen = panel.style.display !== 'none';
-    // 다른 패널 모두 닫기
-    document.querySelectorAll('[id^="mi-panel-"]').forEach(p => p.style.display = 'none');
-    document.querySelectorAll('[id^="mi-arr-"]').forEach(a => a.style.transform = '');
-    if (!isOpen) {
-        panel.style.display = 'block';
-        if (arr) arr.style.transform = 'rotate(90deg)';
-    }
-}
+    context.eventSource.on(context.event_types.CHAT_CHANGED, () => {
+        safeInjectAll();
+        try { updateExtensionPrompt(); } catch (error) { console.error('[PetSummoner] updateExtensionPrompt 실패:', error); }
+        try { updateButtonUI(); } catch (error) { console.error('[PetSummoner] updateButtonUI 실패:', error); }
+    });
 
-function getMemoryItems() {
+    context.eventSource.on(context.event_types.GENERATION_ENDED, resetOneShotIfNeeded);
+    context.eventSource.on(context.event_types.GENERATION_STOPPED, resetOneShotIfNeeded);
+
+    bindTap('#extensionsMenuButton', () => {
+        setTimeout(() => {
+            try { injectMenuItem(); } catch (error) { console.error('[PetSummoner] injectMenuItem 실패:', error); }
+        }, 50);
+    });
+
+    // 마법봉 메뉴 항목 / 입력창 버튼 클릭은 document에 위임하고, click+touchend를 함께 건다.
+    // (요소 자체에 직접 붙이면, 그 DOM 노드가 나중에 재생성되는 환경에서 리스너가 사라질 수 있고,
+    //  click만 걸면 일부 모바일 환경에서 터치가 click으로 합성되지 않을 수 있다.)
+    bindTap('#pet_summoner_menu_item', () => {
+        openMainPanel();
+    });
+    bindTap('#pet_summon_active', (e) => {
+        if ($(e.target).closest('.ps-cancel-badge').length) return;
+        openTagPopup();
+    });
+    bindTap('#pet_summon_active .ps-cancel-badge', (e) => {
+        e.stopPropagation();
+        clearArmed();
+    });
+
+    // 초기 삽입 시도 (실패해도 위 리스너들이 이미 등록되어 있으므로 이후 재시도됨)
+    safeInjectAll();
     try {
-        const key = getCurrentCharKey();
-        return ctx.extensionSettings[EXT_NAME]?.memoryItems?.[key] || [];
-    } catch { return []; }
-}
-
-function saveMemoryItems(items) {
-    try {
-        const key = getCurrentCharKey();
-        if (!ctx.extensionSettings[EXT_NAME].memoryItems) ctx.extensionSettings[EXT_NAME].memoryItems = {};
-        ctx.extensionSettings[EXT_NAME].memoryItems[key] = items;
-        ctx.saveSettingsDebounced();
-    } catch(e) { console.error('[SC] memoryItems 저장 실패:', e); }
-}
-
-function deleteMemoryItem(id) {
-    const items = getMemoryItems().filter(i => i.id !== id);
-    saveMemoryItems(items);
-    document.getElementById('mi-row-' + id)?.remove();
-    toastr.success('삭제됐어요!');
-}
-
-function toggleMemoryItemPin(id) {
-    const items = getMemoryItems();
-    const item = items.find(i => i.id === id);
-    if (!item) return;
-    item.pinned = !item.pinned;
-    saveMemoryItems(items);
-    injectMemoryPrompt();
-    renderMemoryItemsView();
-    toastr.success(item.pinned ? '📌 AI가 이 아이템을 기억해요!' : '핀을 해제했어요');
-}
-
-async function extractMemoryItem() {
-    const msgs = getSelectedMessages();
-    if (!msgs.length) { toastr.warning('메시지를 선택해주세요!'); return; }
-    const resultEl = document.getElementById('sc-item-result');
-    if (!resultEl) return;
-    resultEl.style.display = 'block';
-    resultEl.innerHTML = `<div style="background:#f0f0f5;border-radius:14px;padding:14px;text-align:center;box-shadow:${NEO_IN};font-size:13px;color:#9898a8;">🎁 AI가 아이템을 분석하고 있어요...</div>`;
-    try {
-        const { generateRaw } = ctx;
-        if (!generateRaw) throw new Error('generateRaw를 사용할 수 없습니다.');
-        const conversation = msgs.map(m => `${m.name}: ${m.text}`).join('\n\n');
-        const prompt = `아래 대화에서 기억할 만한 오브젝트(선물, 소품, 장소 등)를 하나 찾아서 반드시 아래 JSON 형식으로만 응답해줘. 다른 텍스트 없이 JSON만. 모든 필드는 반드시 한국어로 작성할 것.
-
-{"emoji":"이모지1개","name":"아이템이름(한국어)","giver":"준사람→받은사람(없으면 빈문자열)","date":"날짜(YYYY-MM-DD 형식)","place":"장소","meaning":"이 오브젝트의 감정적 의미(2~3문장, 한국어)"}
-
-=== 대화 ===
-${conversation}`;
-        const raw = await generateRaw({ systemPrompt: '오브젝트 추출 AI. JSON만 출력.', prompt, streaming: false });
-        const cleaned = raw.replace(/```json|```/g, '').trim();
-        const item = JSON.parse(cleaned);
-        item.id = Date.now();
-        item.pinned = false;
-        item.date = item.date && item.place ? `${item.date} · ${item.place}` : (item.date || item.place || '');
-        resultEl.innerHTML = `
-        <div style="background:#f0f0f5;border-radius:14px;padding:14px;box-shadow:${NEO_MD};">
-          <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
-            <div style="width:48px;height:48px;border-radius:13px;background:#fff8ee;display:flex;align-items:center;justify-content:center;font-size:24px;flex-shrink:0;box-shadow:${NEO_SM};">${esc(item.emoji||'🎁')}</div>
-            <div>
-              <div style="font-size:15px;font-weight:700;color:#2a2a3a;">${esc(item.name||'')}</div>
-              <div style="font-size:12px;color:#9898a8;margin-top:2px;">${esc(item.giver||'')}</div>
-            </div>
-          </div>
-          <div style="height:0.5px;background:rgba(0,0,0,0.07);margin-bottom:12px;"></div>
-          <div style="margin-bottom:9px;">
-            <div style="font-size:10px;color:#9898a8;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;margin-bottom:4px;">📅 날짜 · 📍 장소</div>
-            <div style="font-size:13px;font-weight:600;color:#2a2a3a;">${esc(item.date||'')}</div>
-          </div>
-          <div style="margin-bottom:12px;">
-            <div style="font-size:10px;color:#9898a8;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;margin-bottom:4px;">💬 의미</div>
-            <div style="font-size:13px;color:#5a5a7a;line-height:1.75;">${esc(item.meaning||'')}</div>
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button onclick="document.getElementById('sc-item-result').style.display='none'" style="flex:1;padding:10px;border-radius:12px;border:none;background:#f0f0f5;font-size:12px;font-weight:600;color:#7a706a;cursor:pointer;font-family:inherit;box-shadow:${NEO_SM};">다시 추출</button>
-            <button onclick="saveMemoryItemFromExtract(${JSON.stringify(item).replace(/"/g,'&quot;')})" style="flex:1.3;padding:10px;border-radius:12px;border:none;background:#f0f0f5;font-size:12px;font-weight:600;color:#5a5278;cursor:pointer;font-family:inherit;box-shadow:${NEO_SM};">🎁 갤러리에 저장</button>
-          </div>
-        </div>`;
-    } catch(e) {
-        console.error('[SC] extractMemoryItem 오류:', e);
-        resultEl.innerHTML = `<div style="background:#f0f0f5;border-radius:14px;padding:14px;text-align:center;font-size:13px;color:#9898a8;">추출 실패: ${esc(e.message)}</div>`;
-    }
-}
-
-function saveMemoryItemFromExtract(item) {
-    const items = getMemoryItems();
-    items.unshift(item);
-    saveMemoryItems(items);
-    toastr.success('🎁 추억 아이템이 저장됐어요!');
-    document.getElementById('sc-item-result').style.display = 'none';
-}
-
-function importMemoryItemsFromFile() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.txt,.json';
-    input.onchange = async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        const text = await file.text();
-        const inner = document.getElementById('sc-gallery-inner');
-        if (!inner) return;
-        // 로딩 상태 표시
-        renderMemoryItemsView('loading', text, file.name);
-    };
-    input.click();
-}
-
-async function processMemoryItemsFile(rawText, fileName) {
-    const inner = document.getElementById('sc-gallery-inner');
-    if (!inner) return;
-
-    // JSON인지 txt인지 판별
-    let items = [];
-    try {
-        const parsed = JSON.parse(rawText);
-        if (Array.isArray(parsed)) {
-            items = parsed.map((p, i) => ({
-                id: Date.now() + i,
-                emoji: p.emoji || '🎁',
-                name: p.name || '',
-                giver: p.giver || '',
-                date: p.date ? (p.place ? `${p.date} · ${p.place}` : p.date) : (p.place || ''),
-                meaning: p.meaning || '',
-                pinned: false,
-            }));
-            finishMemoryImport(items);
-            return;
-        }
-    } catch(e) {
-        // txt — AI로 파싱
+        updateExtensionPrompt();
+    } catch (error) {
+        console.error('[PetSummoner] updateExtensionPrompt 실패:', error);
     }
 
-    // txt: AI 파싱
-    try {
-        const { generateRaw } = ctx;
-        if (!generateRaw) throw new Error('generateRaw 없음');
-        const prompt = `아래 텍스트에서 추억 아이템 목록을 파싱해서 JSON 배열로만 응답해줘. 다른 텍스트 없이 JSON만.
+    // 일부 환경에서 입력창/마법봉 메뉴 DOM이 늦게 생성될 수 있어 한 번 더 재시도한다.
+    setTimeout(safeInjectAll, 2000);
 
-규칙:
-- name, giver, place, meaning 모두 반드시 한국어로 작성 (영어 입력이어도 한국어로 번역)
-- giver 형식: "준사람→받은사람" (예: 막스→시시, 시시→막스)
-- emoji는 아이템 분위기에 맞는 이모지 1개
-
-형식: [{"emoji":"이모지","name":"아이템이름(한국어)","giver":"준사람→받은사람(한국어이름)","date":"날짜(YYYY-MM-DD)","place":"장소(한국어)","meaning":"의미(한국어 2~3문장)"}]
-
-=== 텍스트 ===
-${rawText.slice(0, 3000)}`;
-        const raw = await generateRaw({ systemPrompt: '아이템 파싱 AI. 모든 필드 한국어로. JSON 배열만 출력.', prompt, streaming: false });
-        const cleaned = raw.replace(/```json|```/g, '').trim();
-        const parsed = JSON.parse(cleaned);
-        items = parsed.map((p, i) => ({
-            id: Date.now() + i,
-            emoji: p.emoji || '🎁',
-            name: p.name || '',
-            giver: p.giver || '',
-            date: p.date ? (p.place ? `${p.date} · ${p.place}` : p.date) : (p.place || ''),
-            meaning: p.meaning || '',
-            pinned: false,
-        }));
-        finishMemoryImport(items);
-    } catch(e) {
-        toastr.error('파일 파싱 실패: ' + e.message);
-        renderMemoryItemsView();
-    }
+    console.log('[PetSummoner] 확장이 로드되었습니다.');
 }
 
-function finishMemoryImport(newItems) {
-    const existing = getMemoryItems();
-    const merged = [...newItems, ...existing];
-    saveMemoryItems(merged);
-    toastr.success(`🎁 ${newItems.length}개 아이템이 추가됐어요!`);
-    renderMemoryItemsView();
-}
-
-function injectStyles() {
-    if (document.getElementById('sc-global-style')) return;
-    const style = document.createElement('style');
-    style.id = 'sc-global-style';
-    style.textContent = `@keyframes scWave { 0%,100%{transform:scaleY(0.4);opacity:0.4} 50%{transform:scaleY(1);opacity:1} }`;
-    document.head.appendChild(style);
-}
-
-window.selectTag = selectTag;
-window.generateCard = generateCard;
-window.saveCardToGallery = saveCardToGallery;
-window.closeCreatePopup = closeCreatePopup;
-window.retryGenerateCard = retryGenerateCard;
-window.saveCardAsImage = saveCardAsImage;
-window.renderFolderView = renderFolderView;
-window.toggleAccordion = toggleAccordion;
-window.deleteCard = deleteCard;
-window.reopenGalleryMain = reopenGalleryMain;
-window.togglePin = togglePin;
-window.renderMemoryItemsView = renderMemoryItemsView;
-window.toggleMemoryItem = toggleMemoryItem;
-window.deleteMemoryItem = deleteMemoryItem;
-window.toggleMemoryItemPin = toggleMemoryItemPin;
-window.extractMemoryItem = extractMemoryItem;
-window.saveMemoryItemFromExtract = saveMemoryItemFromExtract;
-window.importMemoryItemsFromFile = importMemoryItemsFromFile;
-
-jQuery(async () => { injectStyles(); await init(); });
+jQuery(() => {
+    boot();
+});
