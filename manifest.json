@@ -1,12 +1,11 @@
 {
-    "display_name": "천사에게",
-    "loading_order": 100,
+    "display_name": "Scene Capture",
+    "version": "6.1.0",
+    "description": "명장면을 AI 카드로 저장하고 갤러리로 관리",
+    "author": "daeun9307",
+    "homePage": "https://github.com/daeun9307/st-SceneGallery",
     "requires": [],
     "optional": [],
     "js": "index.js",
-    "css": "style.css",
-    "author": "User",
-    "version": "3.0.0",
-    "homePage": "",
-    "auto_update": false
+    "css": "style.css"
 }
